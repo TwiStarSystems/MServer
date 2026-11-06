@@ -322,28 +322,16 @@ install_hostctl_helper() {
     print_info "Installing host-control helper to $HOSTCTL_DEST..."
     install -o root -g root -m 0755 "$src" "$HOSTCTL_DEST"
 
-    # Scoped sudoers rule: www-data may run ONLY the helper, authenticating with
-    # the root password (rootpw) — www-data itself has no password. Validate with
-    # visudo before installing so a bad rule can never lock out sudo.
-    print_info "Installing sudoers rule ($SUDOERS_FILE)..."
-    local tmp
-    tmp="$(mktemp)"
-    cat > "$tmp" <<EOF
-# MServer — allow the panel (www-data) to run ONLY the host-control helper,
-# authenticating with the root password. Managed by install.sh; do not edit.
-Defaults:www-data rootpw
-Defaults:www-data !requiretty
-www-data ALL=(root) $HOSTCTL_DEST
-EOF
-    if visudo -cf "$tmp" >/dev/null 2>&1; then
-        install -o root -g root -m 0440 "$tmp" "$SUDOERS_FILE"
-        rm -f "$tmp"
+    # The helper owns its sudoers rule and job/state directories, so the panel's
+    # self-update can refresh them too. www-data may run only the helper, with
+    # the root password (rootpw) — except the read-only `start os-check`.
+    print_info "Installing sudoers rule + job directories..."
+    if SUDO_USER= "$HOSTCTL_DEST" setup; then
         print_success "Host-control helper + sudoers rule installed"
-        print_info "Panel OS updates require the root account to have a password set."
+        print_info "Panel OS/app updates require the root account to have a password set."
     else
-        rm -f "$tmp"
-        print_error "Generated sudoers rule failed validation — NOT installing it."
-        print_warning "Panel-driven OS updates will be unavailable."
+        print_error "Host-control setup failed — sudoers rule NOT installed."
+        print_warning "Panel-driven updates will be unavailable."
     fi
 }
 
@@ -1028,6 +1016,8 @@ do_uninstall() {
         print_info "Removing host-control helper ($HOSTCTL_DEST)..."
         rm -f "$HOSTCTL_DEST"
     fi
+    # Job logs and the app-update staging/rollback area.
+    rm -rf /var/log/mserver-hostctl /var/lib/mserver-hostctl
     
     echo ""
     print_success "MServer has been uninstalled"

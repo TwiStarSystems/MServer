@@ -884,22 +884,47 @@
           <div class="tool-panel">
             <div class="tool-panel-header">
               <h3>🔄 System Updates</h3>
-              <span class="tool-description">Patch the host OS &amp; Java, and restart the panel service</span>
+              <span class="tool-description">Update MServer and the host OS, reboot, and restart the panel service</span>
               <div class="tool-header-actions">
-                <button class="btn btn-small" onclick="loadOsUpdateStatus()" title="Refresh status">🔄</button>
+                <button class="btn btn-small" onclick="loadOsUpdateStatus(true)" title="Refresh status">🔄</button>
               </div>
             </div>
             <div class="tool-panel-body">
-              <!-- Status cards -->
+              <!-- MServer -->
+              <h4 style="margin:0 0 0.5rem;">MServer</h4>
               <div class="update-info-section" style="display:flex; gap:1rem; flex-wrap:wrap;">
                 <div class="info-card">
-                  <label>App Version</label>
+                  <label>Installed</label>
                   <div id="os-status-version" class="version-display">Loading…</div>
+                  <small id="app-rollback-info" class="version-date"></small>
                 </div>
+                <div class="info-card">
+                  <label>Latest release</label>
+                  <div id="app-latest-version" class="version-display">—</div>
+                  <small id="app-latest-info" class="version-date"></small>
+                </div>
+              </div>
+              <div class="os-update-buttons" style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.75rem;">
+                <button class="btn btn-small" onclick="checkAppUpdate(true)">🔍 Check for MServer update</button>
+                <button class="btn btn-small btn-success" id="app-update-btn" style="display:none;" onclick="startAppUpdate()">⬇️ Update MServer</button>
+                <button class="btn btn-small btn-secondary" id="app-rollback-btn" style="display:none;" onclick="startAppRollback()">↩️ Roll back</button>
+              </div>
+              <details id="app-release-notes-wrap" style="display:none; margin-top:0.75rem;">
+                <summary>Release notes</summary>
+                <pre id="app-release-notes" style="max-height:240px; overflow:auto; white-space:pre-wrap; word-break:break-word; margin-top:0.25rem;"></pre>
+              </details>
+
+              <!-- Host OS -->
+              <h4 style="margin:1.5rem 0 0.5rem;">Host OS</h4>
+              <div class="update-info-section" style="display:flex; gap:1rem; flex-wrap:wrap;">
                 <div class="info-card">
                   <label>Pending OS Updates</label>
                   <div id="os-status-pending" class="version-display">—</div>
-                  <small id="os-status-reboot" class="version-date"></small>
+                  <small id="os-status-security" class="version-date"></small>
+                </div>
+                <div class="info-card">
+                  <label>Reboot</label>
+                  <div id="os-status-reboot" class="version-display" style="font-size:0.9rem;">—</div>
                 </div>
                 <div class="info-card">
                   <label>Kernel / Java</label>
@@ -907,31 +932,34 @@
                   <small id="os-status-java" class="version-date">—</small>
                 </div>
               </div>
+              <div class="os-update-buttons" style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.75rem;">
+                <button class="btn btn-small" onclick="startHostJob('os-check')" title="Refreshes package lists; no password needed">🔍 Check for OS updates</button>
+                <button class="btn btn-small btn-success" onclick="startHostJob('os-update-security')">🛡️ Install security updates</button>
+                <button class="btn btn-small btn-success" onclick="startHostJob('os-update-full')">⬇️ Install all updates</button>
+                <button class="btn btn-small btn-danger" onclick="startHostJob('reboot')">⏻ Reboot host</button>
+                <button class="btn btn-small btn-danger" onclick="restartMserverService()">♻️ Restart service</button>
+              </div>
 
-              <!-- Action controls -->
-              <div class="os-update-controls" style="margin-top:1.25rem;">
+              <!-- Authorisation -->
+              <div class="os-update-controls" style="margin-top:1.5rem;">
                 <p class="settings-description">
-                  Applying updates and restarting the service run as <strong>root</strong> on the host.
-                  Enter the server's <strong>root password</strong> to authorise the action — it is used
-                  once and never stored. (The host's root account must have a password set.)
+                  Updates, rollback, reboot and service restart run as <strong>root</strong> on the host.
+                  Enter the server's <strong>root password</strong> to authorise them — it is used once and
+                  never stored (the host's root account must have a password set). Checking for OS updates
+                  needs no password. Jobs run outside the panel, so they keep going if the panel restarts.
                 </p>
                 <div class="form-group" style="max-width:360px;">
                   <label for="os-update-password">Root password</label>
                   <input type="password" id="os-update-password" autocomplete="off"
-                         placeholder="Required to apply updates / restart">
-                </div>
-                <div class="os-update-buttons" style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.5rem;">
-                  <button class="btn btn-small" onclick="runOsUpdate('check')">🔍 Check for updates</button>
-                  <button class="btn btn-small btn-success" onclick="runOsUpdate('apply')">⬇️ Apply OS update</button>
-                  <button class="btn btn-small btn-danger" onclick="restartMserverService()">♻️ Restart service</button>
+                         placeholder="Required for updates / reboot / restart">
                 </div>
               </div>
 
               <!-- Output log -->
               <div class="os-update-output-wrap" style="margin-top:1.25rem;">
-                <label>Output</label>
+                <label>Output <small id="host-job-state" class="version-date"></small></label>
                 <pre id="os-update-output"
-                     style="max-height:340px; overflow:auto; white-space:pre-wrap; word-break:break-word; background:#0b0b0b; color:#dcdcdc; padding:0.75rem; border-radius:6px; margin-top:0.25rem;">Ready.</pre>
+                     style="max-height:400px; overflow:auto; white-space:pre-wrap; word-break:break-word; background:#0b0b0b; color:#dcdcdc; padding:0.75rem; border-radius:6px; margin-top:0.25rem;">Ready.</pre>
               </div>
             </div>
           </div>

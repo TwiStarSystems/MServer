@@ -95,7 +95,8 @@ function _notifTypeIcon(type) {
     case 'action_notify':    return 'ℹ️';
     case 'action_approved':  return '✅';
     case 'action_rejected':  return '❌';
-    default:                 return '🔔';
+    case 'host_job':         return '🖥️';
+    default:                return '🔔';
   }
 }
 

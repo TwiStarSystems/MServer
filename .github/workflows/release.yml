@@ -95,26 +95,18 @@ jobs:
 
           ### Update Existing Installation
 
-          **Master Node:**
-          \`\`\`bash
-          cd /opt/mserver
-          git pull origin main
-          sudo ./install.sh update
-          \`\`\`
+          From the panel: **Settings → Updates → Update MServer** (downloads this
+          release's \`mserver-${TAG_NAME}.tar.gz\`, verifies it against \`SHA256SUMS\`,
+          snapshots the current version for one-click rollback, then restarts).
 
-          **Slave Node:**
+          Or from a source checkout on the host:
           \`\`\`bash
-          cd /opt/mserver
-          git pull origin main
-          sudo ./install.sh update
+          git -C MServer pull && cd MServer && sudo ./install.sh update
           \`\`\`
-
-          Or use the built-in auto-update feature from the web interface (Settings → Tools → Auto-Update).
 
           ## 🔒 Security Notes
 
-          - All configurations and encryption keys are preserved during updates
-          - Master-Slave communication remains encrypted
+          - All configurations are preserved during updates
           - User data and server files are never touched during updates
 
           ## 📚 Documentation
@@ -137,14 +129,33 @@ jobs:
           **Full Changelog**: ${PREVIOUS_TAG:+https://github.com/TwiStarSystems/MServer/compare/${PREVIOUS_TAG}...${TAG_NAME}}
           EOF
 
+      # The panel's self-update (mserver-hostctl app-update) downloads exactly
+      # these two assets: the archive name and its SHA256SUMS line must match.
+      - name: Build Release Archive
+        run: |
+          TAG_NAME="${{ steps.version.outputs.tag_name }}"
+          VERSION="${{ steps.version.outputs.version }}"
+          if ! grep -qx "version=${VERSION}" version; then
+            echo "::error::version file does not say version=${VERSION}"
+            exit 1
+          fi
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="mserver-${TAG_NAME}/" \
+            -o "dist/mserver-${TAG_NAME}.tar.gz" "${TAG_NAME}"
+          (cd dist && sha256sum "mserver-${TAG_NAME}.tar.gz" > SHA256SUMS)
+          cat dist/SHA256SUMS
+
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag_name }}
           name: Release ${{ steps.version.outputs.tag_name }}
           body_path: /tmp/release_notes.md
           draft: false
           prerelease: false
+          files: |
+            dist/mserver-${{ steps.version.outputs.tag_name }}.tar.gz
+            dist/SHA256SUMS
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

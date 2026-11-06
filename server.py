@@ -17288,115 +17288,327 @@ def api_get_current_version():
         return api_error(str(e), 500)
 
 
-# ==================== Host / OS Update API ====================
+# ==================== Host / OS / App Update API ====================
 # The panel runs unprivileged (www-data). Host-layer actions are delegated to the
 # root-owned helper /usr/local/sbin/mserver-hostctl, which is the ONLY command the
-# scoped sudoers rule (installed by install.sh) permits www-data to run as root.
-# Read-only status needs no privilege; applying updates / restarting requires the
-# operator to supply the root password per request (piped to `sudo -S`, never stored).
+# scoped sudoers rule permits www-data to run as root. Every mutating action needs
+# the operator's root password per request (piped to `sudo -S`, never stored); the
+# read-only package check is allowed without one.
+#
+# Long-running actions (OS updates, MServer self-update, rollback, reboot) are not
+# run under this process: `mserver-hostctl start` launches them as their own
+# transient systemd unit, so a service restart mid-run (an apt hook, or the app
+# update restarting mserver itself) cannot kill dpkg half-way. The helper writes
+# the job's output to HOSTCTL_LOG_DIR/<id>.log (group-readable by www-data) and
+# its exit code to <id>.rc; the UI polls /api/system/host-job/<id>.
 
 HOSTCTL_PATH = '/usr/local/sbin/mserver-hostctl'
+HOSTCTL_LOG_DIR = Path('/var/log/mserver-hostctl')
+HOSTCTL_JOB_ID_RE = re.compile(r'^[0-9]{14}-[0-9]{1,5}$')
+RELEASE_TAG_RE = re.compile(r'^v\d+\.\d+\.\d+$')
+# Must match RELEASE_REPO in mserver-hostctl, which is what actually downloads.
+UPDATE_RELEASE_REPO = 'TwiStarSystems/MServer'
+# Routes that take the root password: a stolen admin session must not be able to
+# brute-force it at the default per-route budget.
+HOSTCTL_AUTH_LIMIT = '10 per 15 minutes'
+HOST_JOB_LOG_CHUNK = 512 * 1024
+
+HOST_JOB_ACTIONS = {
+    'os-check': 'OS update check',
+    'os-update-security': 'Security update',
+    'os-update-full': 'Full OS update',
+    'app-update': 'MServer update',
+    'app-rollback': 'MServer rollback',
+    'reboot': 'Host reboot',
+}
+# The only action the sudoers rule allows without a password.
+HOST_JOB_PASSWORDLESS = {'os-check'}
+
+_release_cache = {'at': 0.0, 'data': None}
+_release_cache_lock = threading.Lock()
+RELEASE_CACHE_SECONDS = 600
 
 
 def _hostctl_auth_failed(output):
-    """Heuristic: did sudo reject the supplied password (vs. the command failing)?"""
+    """Did sudo reject the supplied password (vs. the command failing)? Matches
+    sudo's own wording only — not a bare 'sorry', which apt output can contain."""
     o = (output or '').lower()
-    return ('try again' in o or 'incorrect password' in o
-            or 'password is required' in o or 'authentication failure' in o
-            or 'sorry' in o)
+    return ('sorry, try again' in o or 'incorrect password' in o
+            or 'a password is required' in o or 'authentication failure' in o)
 
 
-def _run_hostctl_sudo(subcmd, password, timeout):
-    """Run `sudo -S -k mserver-hostctl <subcmd>`, feeding the root password on
-    stdin. `-k` forces re-auth every call (no cached credentials). Returns
+def _run_hostctl_sudo(args, password, timeout):
+    """Run `mserver-hostctl <args>` as root via sudo. With a password: `sudo -S -k`
+    (fed on stdin; -k forces re-auth every call, no cached credentials). Without:
+    `sudo -n`, which succeeds only for the sudoers NOPASSWD entries. Returns
     (returncode, combined_output). The password is never logged or returned."""
-    proc = subprocess.run(
-        ['sudo', '-S', '-k', '-p', '', HOSTCTL_PATH, subcmd],
-        input=(password + '\n'),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    if password:
+        argv = ['sudo', '-S', '-k', '-p', '', HOSTCTL_PATH, *args]
+        stdin = password + '\n'
+    else:
+        argv = ['sudo', '-n', HOSTCTL_PATH, *args]
+        stdin = ''
+    proc = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
     return proc.returncode, ((proc.stdout or '') + (proc.stderr or ''))
 
 
-@app.route('/api/system/os-status', methods=['GET'])
-@admin_required
-def api_system_os_status():
-    """Read-only host/update status (pending package count, reboot flag, kernel,
-    Java, app version). Runs the helper unprivileged — no password required."""
-    try:
-        result = subprocess.run(
-            [HOSTCTL_PATH, 'status', '--kv'],
-            capture_output=True, text=True, timeout=30
-        )
-    except FileNotFoundError:
-        return api_error('host-control helper not installed', 503, detail=HOSTCTL_PATH)
-    except subprocess.TimeoutExpired:
-        return api_error('host status timed out', 504)
-    except Exception as e:
-        return api_error(str(e), 500)
-
+def _hostctl_status():
+    """Parse `mserver-hostctl status --kv` (unprivileged) into a dict."""
+    result = subprocess.run([HOSTCTL_PATH, 'status', '--kv'],
+                            capture_output=True, text=True, timeout=60)
     if result.returncode != 0:
-        return api_error('host status failed', 500, detail=(result.stderr or '').strip())
-
+        raise RuntimeError((result.stderr or '').strip() or 'host status failed')
     data = {}
     for line in result.stdout.splitlines():
         if '=' in line:
             k, v = line.split('=', 1)
             data[k.strip()] = v.strip()
+    return data
+
+
+def _version_tuple(v):
+    """'v4.1.0' / '4.1.0' → (4, 1, 0); None when it isn't X.Y.Z."""
+    m = re.match(r'^v?(\d+)\.(\d+)\.(\d+)$', (v or '').strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _read_host_job_meta(job_id):
+    meta = {}
     try:
-        pending = int(data.get('pending', '0'))
-    except ValueError:
-        pending = 0
+        for line in (HOSTCTL_LOG_DIR / f'{job_id}.meta').read_text().splitlines():
+            if '=' in line:
+                k, v = line.split('=', 1)
+                meta[k] = v
+    except FileNotFoundError:
+        return None
+    return meta
+
+
+def _latest_host_job_id():
+    try:
+        ids = [p.stem for p in HOSTCTL_LOG_DIR.glob('*.meta') if HOSTCTL_JOB_ID_RE.match(p.stem)]
+    except OSError:
+        return None
+    # Ids start with a YYYYmmddHHMMSS timestamp, so they sort chronologically.
+    return max(ids) if ids else None
+
+
+def _host_job_unit_active(job_id):
+    try:
+        r = subprocess.run(['systemctl', 'is-active', f'mserver-hostjob-{job_id}.service'],
+                           capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() in ('active', 'activating')
+    except Exception:
+        return False
+
+
+@app.route('/api/system/os-status', methods=['GET'])
+@admin_required
+def api_system_os_status():
+    """Read-only host/update status (pending package counts, reboot flag, kernel,
+    Java, app version, running/last host job, available rollback). Runs the
+    helper unprivileged — no password required."""
+    try:
+        data = _hostctl_status()
+    except FileNotFoundError:
+        return api_error('host-control helper not installed', 503, detail=HOSTCTL_PATH)
+    except subprocess.TimeoutExpired:
+        return api_error('host status timed out', 504)
+    except Exception as e:
+        return api_error('host status failed', 500, detail=str(e))
+
+    def _int(key):
+        try:
+            return int(data.get(key, '0'))
+        except ValueError:
+            return 0
+
     return api_success({
         'version': data.get('version', 'unknown'),
-        'pending': pending,
+        'pending': _int('pending'),
+        'securityPending': _int('security_pending'),
         'rebootRequired': data.get('reboot_required') == '1',
         'kernel': data.get('kernel', ''),
         'java': data.get('java', ''),
+        'activeJob': data.get('active_job') or None,
+        'lastJob': _latest_host_job_id(),
+        'rollbackVersion': data.get('rollback_version') or None,
     })
 
 
-@app.route('/api/system/os-update', methods=['POST'])
+@app.route('/api/system/host-job', methods=['POST'])
 @admin_required
-def api_system_os_update():
-    """Run the host OS update. Body: {mode: 'check'|'apply', password}.
-    'check' is a dry run (apt refresh + report); 'apply' upgrades packages + Java."""
+@limiter.limit(HOSTCTL_AUTH_LIMIT)
+def api_system_host_job_start():
+    """Start a detached host job. Body: {action, password, tag?}. `action` is one
+    of HOST_JOB_ACTIONS; `tag` (vX.Y.Z) is required for app-update. Returns 202
+    {started, jobId}; poll GET /api/system/host-job/<jobId> for output."""
     data = request.get_json(silent=True) or {}
-    mode = data.get('mode', 'check')
-    password = data.get('password', '')
-    if mode not in ('check', 'apply'):
-        return api_error("mode must be 'check' or 'apply'", 400)
-    if not password:
+    action = data.get('action', '')
+    password = data.get('password', '') or ''
+    tag = (data.get('tag') or '').strip()
+    if action not in HOST_JOB_ACTIONS:
+        return api_error('Unknown action', 400)
+    if action == 'app-update':
+        if not RELEASE_TAG_RE.match(tag):
+            return api_error('A release tag like v4.2.0 is required', 400)
+    else:
+        tag = ''
+    if not password and action not in HOST_JOB_PASSWORDLESS:
         return api_error('Root password is required', 400)
 
-    subcmd = 'os-check' if mode == 'check' else 'os-update'
-    timeout = 180 if mode == 'check' else 1800  # apt upgrade can take a while
+    user_id, user = get_current_user()
+    username = (user or {}).get('username', user_id)
+    label = HOST_JOB_ACTIONS[action] + (f' {tag}' if tag else '')
+    args = ['start', action] + ([tag] if tag else [])
     try:
-        rc, output = _run_hostctl_sudo(subcmd, password, timeout)
+        rc, output = _run_hostctl_sudo(args, password, 60)
     except subprocess.TimeoutExpired:
-        return api_error('operation timed out', 504, ok=False)
+        return api_error('starting the job timed out', 504)
     except FileNotFoundError:
-        return api_error('sudo or host-control helper not found', 503, ok=False)
+        return api_error('sudo or host-control helper not found', 503)
     except Exception as e:
-        return api_error(str(e), 500, ok=False)
+        return api_error(str(e), 500)
     finally:
         # Best-effort: drop our reference to the password (Python strings are
         # immutable, so this cannot truly wipe it from memory).
         password = None
+        data = None
 
-    # 'ok' reflects the hostctl command's own outcome (mirrored into 'success' for
-    # the standard envelope) — always HTTP 200, since the call itself succeeded.
-    resp = {'ok': rc == 0, 'success': rc == 0, 'output': output, 'returncode': rc}
-    if rc != 0 and _hostctl_auth_failed(output):
-        resp['error'] = ('Authentication failed — check the root password. '
-                         '(Requires the root account to have a password set.)')
-    return jsonify(resp)
+    m = re.search(r'^job=(\S+)$', output, re.M)
+    job_id = m.group(1) if m and HOSTCTL_JOB_ID_RE.match(m.group(1)) else None
+
+    if rc != 0:
+        if not password and _hostctl_auth_failed(output):
+            # Passwordless check refused: the sudoers rule predates it.
+            return api_error('Enter the root password — this host\'s sudoers rule does not yet '
+                             'allow password-less checks (run `sudo mserver-hostctl setup`).', 403)
+        if _hostctl_auth_failed(output):
+            print(f"[HostCtl] {label}: root password rejected (requested by {username})")
+            notification_manager.notify_admins(
+                'host_job', 'Host action refused',
+                f'{username} tried to run "{label}" with a wrong root password.')
+            return api_error('Authentication failed — check the root password. '
+                             '(Requires the root account to have a password set.)', 403)
+        if rc == 2 and job_id:
+            return api_error('Another host job is already running', 409, jobId=job_id)
+        return api_error('Could not start the job', 500, output=output.strip())
+    if not job_id:
+        return api_error('Helper did not return a job id', 500, output=output.strip())
+
+    print(f"[HostCtl] {label} started as job {job_id} by {username}")
+    notification_manager.notify_admins(
+        'host_job', f'{label} started', f'Started by {username} (job {job_id}).')
+    return api_success(status=202, started=True, jobId=job_id, action=action)
+
+
+@app.route('/api/system/host-job/<job_id>', methods=['GET'])
+@admin_required
+@limiter.limit(POLLED_READ_LIMIT)
+def api_system_host_job_status(job_id):
+    """Job state + output. ?offset=<bytes> returns only output after that point;
+    the response's `offset` is the value to pass next time. state is 'running',
+    'succeeded', 'failed', or 'interrupted' (no exit code and no live unit —
+    e.g. the host rebooted mid-job)."""
+    if not HOSTCTL_JOB_ID_RE.match(job_id):
+        return api_error('Invalid job id', 400)
+    try:
+        offset = max(0, int(request.args.get('offset', 0)))
+    except ValueError:
+        offset = 0
+    try:
+        meta = _read_host_job_meta(job_id)
+        if meta is None:
+            return api_error('Job not found', 404)
+        rc_path = HOSTCTL_LOG_DIR / f'{job_id}.rc'
+        returncode = None
+        if rc_path.exists():
+            try:
+                returncode = int(rc_path.read_text().strip() or '1')
+            except ValueError:
+                returncode = 1
+        with open(HOSTCTL_LOG_DIR / f'{job_id}.log', 'rb') as f:
+            f.seek(offset)
+            chunk = f.read(HOST_JOB_LOG_CHUNK)
+    except PermissionError:
+        return api_error(f'The panel user cannot read {HOSTCTL_LOG_DIR} — re-run '
+                         f'`sudo mserver-hostctl setup`', 503)
+    except FileNotFoundError:
+        return api_error('Job log not found', 404)
+
+    if returncode is None:
+        state = 'running' if _host_job_unit_active(job_id) else 'interrupted'
+    else:
+        state = 'succeeded' if returncode == 0 else 'failed'
+    # While the job is still writing, hand back only whole lines, so a multi-byte
+    # character is never split across two polls.
+    if state == 'running' and chunk and not chunk.endswith(b'\n'):
+        cut = chunk.rfind(b'\n')
+        chunk = chunk[:cut + 1] if cut >= 0 else b''
+
+    return api_success(
+        jobId=job_id,
+        action=meta.get('action', ''),
+        arg=meta.get('arg', ''),
+        started=int(meta['started']) if meta.get('started', '').isdigit() else None,
+        state=state,
+        returncode=returncode,
+        log=chunk.decode('utf-8', errors='replace'),
+        offset=offset + len(chunk),
+    )
+
+
+@app.route('/api/system/app-update/check', methods=['GET'])
+@admin_required
+def api_system_app_update_check():
+    """Compare the installed version with the latest GitHub release. Cached for
+    RELEASE_CACHE_SECONDS (?refresh=1 bypasses) to stay well inside GitHub's
+    unauthenticated 60 requests/hour."""
+    current, _ = get_current_version()
+    force = request.args.get('refresh') == '1'
+    with _release_cache_lock:
+        cached = _release_cache['data']
+        fresh = cached is not None and time.time() - _release_cache['at'] < RELEASE_CACHE_SECONDS
+    if force or not fresh:
+        try:
+            r = requests.get(
+                f'https://api.github.com/repos/{UPDATE_RELEASE_REPO}/releases/latest',
+                headers={'Accept': 'application/vnd.github+json',
+                         'User-Agent': 'MServer-update-check'},
+                timeout=10)
+        except requests.RequestException as e:
+            return api_error(f'Could not reach GitHub: {e}', 502)
+        if r.status_code != 200:
+            return api_error(f'GitHub returned HTTP {r.status_code}', 502)
+        rel = r.json()
+        tag = rel.get('tag_name') or ''
+        asset_names = {a.get('name') for a in rel.get('assets') or []}
+        cached = {
+            'latest': tag,
+            'name': rel.get('name') or tag,
+            'url': rel.get('html_url') or '',
+            'publishedAt': rel.get('published_at') or '',
+            'notes': (rel.get('body') or '')[:20000],
+            # Releases from before the archive was published can't be installed
+            # from the panel — only via install.sh.
+            'installable': bool(RELEASE_TAG_RE.match(tag))
+                and f'mserver-{tag}.tar.gz' in asset_names and 'SHA256SUMS' in asset_names,
+        }
+        with _release_cache_lock:
+            _release_cache['data'] = cached
+            _release_cache['at'] = time.time()
+
+    cur_t, new_t = _version_tuple(current), _version_tuple(cached['latest'])
+    return api_success(
+        current=current,
+        updateAvailable=bool(cur_t and new_t and new_t > cur_t),
+        **cached,
+    )
 
 
 @app.route('/api/system/service-restart', methods=['POST'])
 @admin_required
+@limiter.limit(HOSTCTL_AUTH_LIMIT)
 def api_system_service_restart():
     """Restart the mserver service. Body: {password}. The restart is detached, so
     this response returns before the service is bounced; the UI then polls to
@@ -17405,8 +17617,10 @@ def api_system_service_restart():
     password = data.get('password', '')
     if not password:
         return api_error('Root password is required', 400)
+    user_id, user = get_current_user()
+    username = (user or {}).get('username', user_id)
     try:
-        rc, output = _run_hostctl_sudo('restart', password, 30)
+        rc, output = _run_hostctl_sudo(['restart'], password, 30)
     except subprocess.TimeoutExpired:
         return api_error('operation timed out', 504, ok=False)
     except FileNotFoundError:
@@ -17415,10 +17629,17 @@ def api_system_service_restart():
         return api_error(str(e), 500, ok=False)
     finally:
         password = None
+        data = None
 
-    resp = {'ok': rc == 0, 'success': rc == 0, 'output': output, 'returncode': rc}
     if rc != 0 and _hostctl_auth_failed(output):
-        resp['error'] = 'Authentication failed — check the root password.'
+        print(f"[HostCtl] service restart: root password rejected (requested by {username})")
+        notification_manager.notify_admins(
+            'host_job', 'Host action refused',
+            f'{username} tried to restart the panel service with a wrong root password.')
+        return api_error('Authentication failed — check the root password.', 403, ok=False)
+    if rc == 0:
+        print(f"[HostCtl] service restart requested by {username}")
+    resp = {'ok': rc == 0, 'success': rc == 0, 'output': output, 'returncode': rc}
     return jsonify(resp)
 
 

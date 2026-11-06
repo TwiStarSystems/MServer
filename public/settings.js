@@ -1212,28 +1212,55 @@ async function loadVersionInfo() {
   }
 }
 
-// ==================== System / OS Update Functions ====================
+// ==================== System / OS / App Update Functions ====================
+// Host jobs run as their own systemd unit (see mserver-hostctl), so the panel
+// can restart under them — an MServer update always does. Polling therefore
+// tolerates the panel being down for a while and picks the job up again after.
 
-// Append a line to the Updates output log.
+const HOST_JOB_LABELS = {
+  'os-check': 'Checking for OS updates',
+  'os-update-security': 'Installing security updates',
+  'os-update-full': 'Installing all OS updates',
+  'app-update': 'Updating MServer',
+  'app-rollback': 'Rolling back MServer',
+  'reboot': 'Rebooting host',
+};
+const HOST_JOB_POLL_MS = 2000;
+const HOST_JOB_MAX_DOWN_MS = 15 * 60 * 1000;  // panel unreachable this long → give up
+let hostJob = null;           // {id, action, offset, timer, downSince}
+let appUpdateInfo = null;     // last /api/system/app-update/check result
+let appRollbackVersion = null;
+
+// Append text to the Updates output log (replace=true clears it first).
 function osUpdateLog(text, replace = false) {
   const el = document.getElementById('os-update-output');
   if (!el) return;
-  if (replace) {
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  if (replace || el.textContent === 'Ready.') {
     el.textContent = text;
   } else {
-    el.textContent += (el.textContent && el.textContent !== 'Ready.' ? '\n' : '') + text;
+    el.textContent += (el.textContent && !el.textContent.endsWith('\n') ? '\n' : '') + text;
   }
-  el.scrollTop = el.scrollHeight;
+  if (replace || atBottom) el.scrollTop = el.scrollHeight;
 }
 
-// Load read-only host/update status (pending packages, reboot flag, kernel, java).
-async function loadOsUpdateStatus() {
+function setHostJobState(text, color = '') {
+  const el = document.getElementById('host-job-state');
+  if (!el) return;
+  el.textContent = text ? '— ' + text : '';
+  el.style.color = color;
+}
+
+function setOsButtonsDisabled(disabled) {
+  document.querySelectorAll('.os-update-buttons button').forEach(b => { b.disabled = disabled; });
+}
+
+// Load read-only host status, and attach to a host job if one is running.
+async function loadOsUpdateStatus(refreshRelease = false) {
   const setText = (id, val) => { const e = document.getElementById(id); if (e) e.textContent = val; };
   setText('os-status-version', 'Loading…');
   setText('os-status-pending', '…');
   setText('os-status-kernel', '…');
-  setText('os-status-java', '');
-  setText('os-status-reboot', '');
   try {
     const response = await fetch('/api/system/os-status');
     const data = await response.json();
@@ -1241,17 +1268,35 @@ async function loadOsUpdateStatus() {
 
     setText('os-status-version', data.version || 'unknown');
     setText('os-status-pending', String(data.pending ?? 0) + (data.pending === 1 ? ' package' : ' packages'));
+    const sec = data.securityPending ?? 0;
+    const secEl = document.getElementById('os-status-security');
+    if (secEl) {
+      secEl.textContent = sec ? `${sec} security update${sec === 1 ? '' : 's'}` : 'No security updates pending';
+      secEl.style.color = sec ? '#e0a800' : '';
+    }
     setText('os-status-kernel', data.kernel || '—');
     setText('os-status-java', data.java || '');
 
     const rebootEl = document.getElementById('os-status-reboot');
     if (rebootEl) {
-      if (data.rebootRequired) {
-        rebootEl.textContent = '⚠ Reboot required';
-        rebootEl.style.color = '#e0a800';
-      } else {
-        rebootEl.textContent = 'No reboot needed';
-        rebootEl.style.color = '';
+      rebootEl.textContent = data.rebootRequired ? '⚠ Reboot required' : 'Not needed';
+      rebootEl.style.color = data.rebootRequired ? '#e0a800' : '';
+    }
+
+    appRollbackVersion = data.rollbackVersion || null;
+    const rbBtn = document.getElementById('app-rollback-btn');
+    if (rbBtn) {
+      rbBtn.style.display = appRollbackVersion ? '' : 'none';
+      rbBtn.textContent = appRollbackVersion ? `↩️ Roll back to ${appRollbackVersion}` : '↩️ Roll back';
+    }
+    setText('app-rollback-info', appRollbackVersion ? `Snapshot of ${appRollbackVersion} kept for rollback` : '');
+
+    if (!hostJob) {
+      if (data.activeJob) {
+        attachHostJob(data.activeJob);
+      } else if (data.lastJob && document.getElementById('os-update-output')?.textContent === 'Ready.') {
+        // Show the most recent job's outcome (e.g. after an update restarted the panel).
+        attachHostJob(data.lastJob);
       }
     }
   } catch (error) {
@@ -1261,44 +1306,201 @@ async function loadOsUpdateStatus() {
     setText('os-status-kernel', '—');
     osUpdateLog('Failed to load host status: ' + error.message);
   }
+  checkAppUpdate(refreshRelease);
 }
 
-// Run the OS update (mode: 'check' dry-run, or 'apply'). Requires the root password.
-async function runOsUpdate(mode) {
+// Compare the installed version with the latest GitHub release.
+async function checkAppUpdate(refresh = false) {
+  const latestEl = document.getElementById('app-latest-version');
+  const infoEl = document.getElementById('app-latest-info');
+  const btn = document.getElementById('app-update-btn');
+  const notesWrap = document.getElementById('app-release-notes-wrap');
+  if (latestEl) latestEl.textContent = 'Checking…';
+  try {
+    const response = await fetch('/api/system/app-update/check' + (refresh ? '?refresh=1' : ''));
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Check failed');
+    appUpdateInfo = data;
+
+    if (latestEl) latestEl.textContent = data.latest || 'unknown';
+    if (infoEl) {
+      const date = data.publishedAt ? formatDateTime(data.publishedAt) : '';
+      if (data.updateAvailable && !data.installable) {
+        infoEl.textContent = 'This release has no panel package — update with install.sh';
+        infoEl.style.color = '#e0a800';
+      } else {
+        infoEl.textContent = data.updateAvailable ? `Update available · ${date}` : `Up to date · ${date}`;
+        infoEl.style.color = data.updateAvailable ? '#28a745' : '';
+      }
+    }
+    if (btn) {
+      const show = data.updateAvailable && data.installable;
+      btn.style.display = show ? '' : 'none';
+      btn.textContent = show ? `⬇️ Update to ${data.latest}` : '⬇️ Update MServer';
+    }
+    if (notesWrap) {
+      notesWrap.style.display = data.notes ? '' : 'none';
+      const notesEl = document.getElementById('app-release-notes');
+      if (notesEl) notesEl.textContent = data.notes || '';  // textContent: no HTML injection
+    }
+  } catch (error) {
+    console.error('App update check failed:', error);
+    if (latestEl) latestEl.textContent = 'Unavailable';
+    if (infoEl) { infoEl.textContent = error.message; infoEl.style.color = ''; }
+    if (btn) btn.style.display = 'none';
+  }
+}
+
+function startAppUpdate() {
+  if (!appUpdateInfo || !appUpdateInfo.updateAvailable || !appUpdateInfo.installable) return;
+  startHostJob('app-update', {
+    tag: appUpdateInfo.latest,
+    confirmText: `Update MServer ${appUpdateInfo.current} → ${appUpdateInfo.latest}?\n\n` +
+      'The panel stops (running Minecraft servers are stopped gracefully), the new version is ' +
+      'installed and started, and it rolls back automatically if it does not come up. ' +
+      'Servers set to auto-start come back with the panel.',
+  });
+}
+
+function startAppRollback() {
+  if (!appRollbackVersion) return;
+  startHostJob('app-rollback', {
+    confirmText: `Roll MServer back to ${appRollbackVersion}?\n\n` +
+      'The panel stops (running Minecraft servers are stopped gracefully) and restarts on the ' +
+      'previous version. The database is kept as it is now.',
+  });
+}
+
+const HOST_JOB_CONFIRM = {
+  'os-update-security': 'Install security updates on the host now?',
+  'os-update-full': 'Install ALL pending OS updates (including Java and new kernel packages) now?',
+  'reboot': 'Reboot the host now?\n\nThe panel and every running Minecraft server are stopped ' +
+            '(servers get up to 60s to save), and everything is unavailable until the host is back.',
+};
+
+// Start a detached host job (see HOST_JOB_LABELS for actions).
+async function startHostJob(action, opts = {}) {
+  if (hostJob) {
+    osUpdateLog('A host job is already running — wait for it to finish.');
+    return;
+  }
   const pwInput = document.getElementById('os-update-password');
   const password = pwInput ? pwInput.value : '';
-  if (!password) {
+  if (!password && action !== 'os-check') {
     osUpdateLog('Enter the root password first.', true);
     if (pwInput) pwInput.focus();
     return;
   }
+  const confirmText = opts.confirmText || HOST_JOB_CONFIRM[action];
+  if (confirmText && !confirm(confirmText)) return;
 
-  const verb = mode === 'apply' ? 'Applying OS update' : 'Checking for updates';
-  osUpdateLog(verb + '… this can take a while, please wait.', true);
   setOsButtonsDisabled(true);
+  osUpdateLog((HOST_JOB_LABELS[action] || action) + '…', true);
   try {
-    const response = await fetch('/api/system/os-update', {
+    const body = { action, password };
+    if (opts.tag) body.tag = opts.tag;
+    const response = await fetch('/api/system/host-job', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode, password }),
+      body: JSON.stringify(body),
     });
-    const data = await response.json();
-    if (data.output) osUpdateLog(data.output, true);
-    if (data.error) osUpdateLog('\n' + data.error);
-    if (!response.ok && !data.output && !data.error) {
-      osUpdateLog('Request failed (HTTP ' + response.status + ')');
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 409 && data.jobId) {
+      osUpdateLog('Another host job is already running — showing it.');
+      attachHostJob(data.jobId);
+      return;
     }
-    if (data.ok) {
-      osUpdateLog('\n✓ Done.');
-      loadOsUpdateStatus();
+    if (!response.ok || !data.jobId) {
+      osUpdateLog(data.error || ('Request failed (HTTP ' + response.status + ')'));
+      if (data.output) osUpdateLog(data.output);
+      setOsButtonsDisabled(false);
+      return;
     }
+    attachHostJob(data.jobId, true);
   } catch (error) {
-    console.error('OS update error:', error);
-    osUpdateLog('\nRequest failed: ' + error.message);
-  } finally {
+    console.error('Host job error:', error);
+    osUpdateLog('Request failed: ' + error.message);
     setOsButtonsDisabled(false);
+  } finally {
     if (pwInput) pwInput.value = '';
   }
+}
+
+// Follow a host job's output until it finishes.
+function attachHostJob(jobId, fresh = false) {
+  if (hostJob && hostJob.timer) clearTimeout(hostJob.timer);
+  hostJob = { id: jobId, action: null, offset: 0, timer: null, downSince: null };
+  if (!fresh) osUpdateLog('', true);
+  setOsButtonsDisabled(true);
+  pollHostJob();
+}
+
+async function pollHostJob() {
+  if (!hostJob) return;
+  const job = hostJob;
+  let data = null;
+  try {
+    const r = await fetch(`/api/system/host-job/${encodeURIComponent(job.id)}?offset=${job.offset}`,
+                          { cache: 'no-store' });
+    data = await r.json();
+    if (!r.ok) {
+      // A real error from a live panel (bad id, unreadable log) — stop following.
+      osUpdateLog('\n' + (data.error || ('HTTP ' + r.status)));
+      finishHostJob(job, null);
+      return;
+    }
+  } catch (_) {
+    // Panel unreachable (restarting for an update, or the host rebooting).
+    if (!job.downSince) {
+      job.downSince = Date.now();
+      setHostJobState('panel restarting — waiting…', '#e0a800');
+    } else if (Date.now() - job.downSince > HOST_JOB_MAX_DOWN_MS) {
+      setHostJobState('panel unreachable — reload the page later', '#dc3545');
+      osUpdateLog('\nThe panel has not come back. Reload this page later to see the result.');
+      finishHostJob(job, null);
+      return;
+    }
+    job.timer = setTimeout(pollHostJob, HOST_JOB_POLL_MS);
+    return;
+  }
+  if (hostJob !== job) return;  // superseded
+
+  if (job.downSince) {
+    job.downSince = null;
+    osUpdateLog('[panel is back online]');
+  }
+  job.action = data.action;
+  if (data.log) osUpdateLog(data.log.replace(/\n$/, ''));
+  job.offset = data.offset;
+
+  const label = HOST_JOB_LABELS[data.action] || data.action;
+  if (data.state === 'running') {
+    setHostJobState(label + (data.arg ? ' ' + data.arg : '') + ' — running', '#17a2b8');
+    job.timer = setTimeout(pollHostJob, data.log ? 250 : HOST_JOB_POLL_MS);  // drain backlog fast
+    return;
+  }
+  const stateText = {
+    succeeded: ['finished', '#28a745'],
+    failed: [`failed (exit ${data.returncode})`, '#dc3545'],
+    interrupted: ['interrupted (the job stopped without finishing)', '#dc3545'],
+  }[data.state] || [data.state, ''];
+  setHostJobState(`${label} ${stateText[0]}`, stateText[1]);
+  finishHostJob(job, data);
+}
+
+function finishHostJob(job, data) {
+  if (hostJob === job) hostJob = null;
+  setOsButtonsDisabled(false);
+  if (!data) return;
+  if (data.state === 'succeeded' && (data.action === 'app-update' || data.action === 'app-rollback')) {
+    // New frontend files are live; this page is still the old version.
+    if (confirm('MServer was ' + (data.action === 'app-update' ? 'updated' : 'rolled back') +
+                '. Reload the page to load the new version?')) {
+      window.location.reload();
+      return;
+    }
+  }
+  loadOsUpdateStatus();
 }
 
 // Restart the mserver service. The connection will drop mid-restart; poll until back.
@@ -1359,9 +1561,6 @@ function pollServiceBack(attempt = 0) {
   }, 2000);
 }
 
-function setOsButtonsDisabled(disabled) {
-  document.querySelectorAll('.os-update-buttons button').forEach(b => { b.disabled = disabled; });
-}
 
 // ==================== JAR Bucket Functions ====================
 
