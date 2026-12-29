@@ -384,6 +384,9 @@ HANG_RESTART_SECONDS = _env_int('HANG_RESTART_SECONDS', 300)
 # How long a server gets to save and exit after `stop` before it is killed.
 STOP_TIMEOUT_SECONDS = max(5, _env_int('STOP_TIMEOUT_SECONDS', 60))
 
+# Days finished jobs and read/dismissed notifications are kept; 0 = forever.
+HISTORY_RETENTION_DAYS = _env_int('HISTORY_RETENTION_DAYS', 90)
+
 # --- Rollback points (issue #40) ---
 # How long a server must stay up after a risky change before the rollback point
 # taken for it is marked 'verified'. Shorter than this and a crash is assumed to
@@ -9076,6 +9079,30 @@ job_manager.register('jar_download', _job_jar_download)
 job_manager.register('duplicate_server', _job_duplicate_server, on_abort=_abort_duplicate_server)
 
 
+def _prune_history():
+    """
+    Delete finished jobs and read or dismissed notifications older than
+    HISTORY_RETENTION_DAYS. Unread notifications and jobs that have not
+    finished stay however old they are. 0 keeps everything.
+    """
+    if HISTORY_RETENTION_DAYS <= 0:
+        return
+    conn = get_db()
+    try:
+        age = timedelta(days=HISTORY_RETENTION_DAYS)
+        # Jobs are stamped in local time, notifications in UTC.
+        conn.execute(
+            "DELETE FROM jobs WHERE status NOT IN ('queued', 'running') "
+            'AND COALESCE(finished, created) < ?', ((datetime.now() - age).isoformat(),))
+        conn.execute(
+            'DELETE FROM notifications WHERE (read=1 OR dismissed=1) AND created < ?',
+            ((datetime.now(timezone.utc) - age).isoformat(),))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        print(f'[Cleanup] Could not prune old history: {e}')
+
+
 def _cleanup_job_artifacts(max_age_hours=24):
     """Remove prepared zip-download artifacts that are stale or orphaned.
 
@@ -9113,6 +9140,11 @@ backup_scheduler.scheduler.add_job(
     _cleanup_job_artifacts, 'interval', hours=6,
     id='job_artifact_cleanup', replace_existing=True,
     next_run_time=datetime.now() + timedelta(seconds=30)
+)
+backup_scheduler.scheduler.add_job(
+    _prune_history, 'interval', hours=24,
+    id='history_cleanup', replace_existing=True,
+    next_run_time=datetime.now() + timedelta(seconds=60)
 )
 
 # Initialize API Manager. Pass the dependencies its routes need explicitly —
