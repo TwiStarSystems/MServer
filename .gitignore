@@ -25,6 +25,17 @@ msc.db
 msc.db-shm
 msc.db-wal
 
+# Written by the running panel
+settings.json
+jar_cache.json
+serverexecutables/
+public/resourcepacks/
+public/favicons/
+configs/jar_bucket_links.json
+
+# Left behind by file-sync tools
+*.sync-conflict-*
+
 # Logs
 *.log
 
