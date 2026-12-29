@@ -8790,6 +8790,49 @@ def _set_properties_keys(properties_path, updates):
     properties_path.write_text('\n'.join(out) + '\n', encoding='utf-8')
 
 
+def _side_ports_for_copy(source_props, server_port):
+    """
+    New RCON and query ports for a duplicated server.
+
+    Args:
+        source_props: The original's server.properties as a dict.
+        server_port: The copy's own game port.
+
+    Returns:
+        The keys to change, only those the original sets. Copied as they are,
+        both servers would ask for the same ports and the one started second
+        would run without RCON or query.
+    """
+    changes = {}
+    if source_props.get('query.port'):
+        # UDP, so it can share the number of the (TCP) game port — which is
+        # also Minecraft's own default.
+        changes['query.port'] = str(server_port)
+    if source_props.get('rcon.port'):
+        taken = set(server_manager.get_all_used_ports())
+        for server_id in server_manager.get_all_server_ids():
+            try:
+                taken.add(_properties_dict(server_manager.get_server_path(server_id)).get('rcon.port'))
+            except (LookupError, OSError):
+                continue
+        start = (_parse_port(source_props['rcon.port']) or 25575) + 1
+        for port in [*range(start, 65536), *range(1024, start)]:
+            if str(port) not in taken:
+                changes['rcon.port'] = str(port)
+                break
+    return changes
+
+
+def _properties_dict(server_dir):
+    """A server's server.properties as a dict; empty if there is none."""
+    path = Path(server_dir) / 'server.properties'
+    if not path.is_file():
+        return {}
+    pairs = (line.split('=', 1) for line in path.read_text(encoding='utf-8', errors='replace').splitlines()
+             if '=' in line and not line.lstrip().startswith('#'))
+    return {key.strip(): value.strip() for key, value in pairs}
+
+
 def _job_duplicate_server(job_id, params, progress, cancel):
     """
     JobManager handler that copies one server's files into a duplicate.
@@ -8861,8 +8904,13 @@ def _job_duplicate_server(job_id, params, progress, cancel):
         motd = params.get('motd')
         if motd:
             props['server-name' if target_cfg.get('category') == 'bedrock' else 'motd'] = motd
-        if props:
-            _set_properties_keys(target_dir / 'server.properties', props)
+        with server_manager.port_lock:
+            # From the original: the copied file already has these same values,
+            # and would count as taking them.
+            props.update(_side_ports_for_copy(
+                _properties_dict(source_dir), props.get('server-port', '')))
+            if props:
+                _set_properties_keys(target_dir / 'server.properties', props)
 
         managed = server_manager._read_managed_conf(source_dir)
         managed.update({
