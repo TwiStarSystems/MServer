@@ -37,7 +37,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -335,6 +335,8 @@ BEDROCK_BANS_FILE = '.mserver_bans.json'
 # version ran it as a child of bash, and Kill (or the forced kill after a slow
 # Stop) then ended only the bash wrapper, leaving bedrock_server running and
 # holding its ports while the panel showed it stopped (issue #109).
+SERVER_CATEGORIES = ('unmodded', 'modded', 'bedrock')
+
 BEDROCK_LAUNCHER_LEGACY_LINE = 'LD_LIBRARY_PATH=. ./bedrock_server\n'
 BEDROCK_LAUNCHER_EXEC_LINES = 'export LD_LIBRARY_PATH=.\nexec ./bedrock_server\n'
 BEDROCK_LAUNCHER = '#!/bin/bash\ncd "$(dirname "$0")"\n' + BEDROCK_LAUNCHER_EXEC_LINES
@@ -5874,8 +5876,8 @@ class ServerManager:
         Extract a ZIP of an existing server directory into a new managed one.
 
         Args:
-            name: Display name. Overridden by the archive's own managed.conf
-                ServerName when it carries one.
+            name: Display name; blank takes the ServerName of the archive's
+                own managed.conf.
             zip_path: Path to the uploaded archive. Not consumed — the caller
                 owns its cleanup.
             java_args: Launch arguments for the new server row.
@@ -5886,8 +5888,9 @@ class ServerManager:
             approved: False writes the row unapproved (server exists on disk
                 but cannot be started until an admin approves it).
             category: 'unmodded', 'modded' or 'bedrock'.
-            port: Port recorded in managed.conf (default '25565'). Not
-                checked for collisions here — the caller does that.
+            port: Port to run on; None keeps the one in the archive's
+                server.properties. See settle_port() for what happens when
+                another server has it.
             engine: Engine label for a fresh managed.conf; when omitted it is
                 guessed from category. Unused if the archive has one.
 
@@ -5920,20 +5923,25 @@ class ServerManager:
                 # every member resolves inside server_dir before extracting.
                 safe_extractall(zipf, server_dir)
 
-            subdirs = [d for d in server_dir.iterdir() if d.is_dir()]
-            if len(subdirs) == 1 and not any(server_dir.glob('*.jar')):
-                subdir = subdirs[0]
-                for item in subdir.iterdir():
-                    shutil.move(str(item), str(server_dir / item.name))
-                subdir.rmdir()
+            shutil.rmtree(server_dir / '__MACOSX', ignore_errors=True)
+            entries = list(server_dir.iterdir())
+            if len(entries) == 1 and entries[0].is_dir():
+                # Renamed first: the folder may contain an entry of its own name.
+                wrapper = entries[0].rename(server_dir / f'.import-{server_id}')
+                for item in wrapper.iterdir():
+                    item.rename(server_dir / item.name)
+                wrapper.rmdir()
 
+            is_bedrock = category == 'bedrock'
             found_jar = None
-            if executable_name:
+            # A plain file name only: joined to server_dir, a path would let the
+            # rename below take a file from anywhere the panel can write.
+            if executable_name and Path(executable_name).name == executable_name:
                 target = server_dir / executable_name
-                if target.exists() and target.suffix == '.jar':
+                if target.is_file() and target.suffix == '.jar':
                     found_jar = target
 
-            if not found_jar:
+            if not found_jar and not is_bedrock:
                 priority_names = ['server.jar', 'paper.jar', 'purpur.jar', 'folia.jar',
                                   'forge.jar', 'neoforge.jar']
                 fallback = None
@@ -5953,7 +5961,16 @@ class ServerManager:
                     standard_jar.unlink()
                 found_jar.rename(standard_jar)
 
-            executable = 'server.jar'
+            executable = 'server.sh' if is_bedrock else 'server.jar'
+            if is_bedrock:
+                binary = server_dir / 'bedrock_server'
+                if not binary.is_file():
+                    raise ValueError('No bedrock_server found in the archive')
+                binary.chmod(0o755)
+                launcher = server_dir / 'server.sh'
+                if not launcher.exists():
+                    launcher.write_text(BEDROCK_LAUNCHER)
+                launcher.chmod(0o755)
 
             managed_conf_path = server_dir / 'managed.conf'
             if managed_conf_path.exists():
@@ -5962,19 +5979,23 @@ class ServerManager:
                 if owner:
                     existing_conf['Owner'] = owner
                 existing_conf.pop('Modded', None)
+                if name:
+                    existing_conf['ServerName'] = name
+                if engine:
+                    existing_conf['Engine'] = engine
                 existing_conf.setdefault('Port', port or '25565')
                 existing_conf.setdefault('AutoStart', 'false')
                 existing_conf.setdefault('LastStarted', '')
                 self._write_managed_conf(server_dir, existing_conf)
-                imported_name    = existing_conf.get('ServerName', name)
+                imported_name    = existing_conf.get('ServerName') or 'Imported Server'
                 imported_version = existing_conf.get('Version', 'Unknown')
             else:
                 if not engine:
                     engine = 'Bedrock' if category == 'bedrock' else (
                              'Unknown' if category == 'modded' else 'Vanilla')
-                self._create_managed_conf(server_dir, server_id, name,
-                                          engine=engine, owner=owner, port=port)
-                imported_name    = name
+                imported_name    = name or 'Imported Server'
+                self._create_managed_conf(server_dir, server_id, imported_name,
+                                          engine=engine, owner=owner, port=port or '25565')
                 imported_version = 'Unknown'
 
             conn = get_db()
@@ -5993,6 +6014,55 @@ class ServerManager:
             if server_dir.exists():
                 shutil.rmtree(server_dir)
             return False, str(e)
+
+    def settle_port(self, server_id, requested=None):
+        """
+        Give a server that arrived with its own server.properties a free port.
+
+        Args:
+            requested: Port the user asked for, or None to keep the one in the
+                file (the edition's default if it names none).
+
+        Returns:
+            A sentence for the user if the server had to be moved to another
+            port, else None.
+
+        Side effects:
+            Writes the port into server.properties and managed.conf, under
+            port_lock so nothing else can claim it in between.
+        """
+        config = self.get_server_config(server_id)
+        server_dir = Path(config['serverPath'])
+        is_bedrock = config.get('category') == 'bedrock'
+        default = 19132 if is_bedrock else 25565
+        with self.port_lock:
+            current = self.get_server_ports(server_id)
+            wanted = _parse_port(requested) or _parse_port(current.get('server-port')) or default
+            used = self.get_all_used_ports(exclude_server_id=server_id)
+
+            # Bedrock binds a second port for IPv6: the next one, or its own.
+            if is_bedrock and str(wanted) == current.get('server-port'):
+                second = _parse_port(current.get('server-portv6')) or wanted + 1
+            else:
+                second = wanted + 1
+            ports = (wanted, second) if is_bedrock else (wanted,)
+            note = None
+            if any(str(p) in used for p in ports):
+                span = 2 if is_bedrock else 1
+                port = next((p for p in range(default, 65536 - span)
+                             if not any(str(p + i) in used for i in range(span))), None)
+                if port is None:
+                    return 'No free port is available. Set one in the server properties.'
+                note = f'Port {wanted} is used by another server, so this one was moved to {port}.'
+                ports = (port, port + 1)[:span]
+            updates = dict(zip(self.BOUND_PORT_KEYS, map(str, ports)))
+            if any(current.get(key) != value for key, value in updates.items()):
+                _set_properties_keys(server_dir / 'server.properties', updates)
+            managed = self._read_managed_conf(server_dir)
+            if managed and managed.get('Port') != updates['server-port']:
+                managed['Port'] = updates['server-port']
+                self._write_managed_conf(server_dir, managed)
+        return note
 
     def register_restored_server(self, server_id, owner=None):
         """
@@ -8590,9 +8660,49 @@ _DUPLICATE_PLAYER_ENTRIES = {
 _DUPLICATE_SKIP_ENTRIES = {'managed.conf', 'logs', 'crash-reports', 'debug', 'cache'}
 
 
+def _parse_port(value):
+    """A port number as an int, or None if value is not one."""
+    try:
+        port = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
+def _one_line(value):
+    """A value as it may be written to a key=value file: without the control
+    characters that would let it start a line, and so a key, of its own."""
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    return re.sub(r'[\x00-\x1f\x7f]', '', str(value))
+
+
 def _is_world_dir(path):
     """A Java world folder (has level.dat) or Bedrock's worlds/ directory."""
     return path.is_dir() and (path.name == 'worlds' or (path / 'level.dat').is_file())
+
+
+def _world_directory(server_id):
+    """
+    Where this server keeps its world: the folder named by level-name in
+    server.properties, which is under worlds/ on Bedrock. Raises ValueError if
+    level-name points outside the server's directory.
+    """
+    config = server_manager.get_server_config(server_id) or {}
+    server_path = server_manager.get_server_path(server_id).resolve()
+    is_bedrock = config.get('category') == 'bedrock'
+    name = 'Bedrock level' if is_bedrock else 'world'
+    properties_path = server_path / 'server.properties'
+    if properties_path.exists():
+        for line in properties_path.read_text(encoding='utf-8', errors='replace').splitlines():
+            key, sep, value = line.partition('=')
+            if sep and key.strip() == 'level-name' and value.strip():
+                name = value.strip()
+    parent = server_path / 'worlds' if is_bedrock else server_path
+    world = (parent / name).resolve()
+    if parent not in world.parents:
+        raise ValueError(f'level-name in server.properties is not a usable folder name: {name}')
+    return world
 
 
 def _set_properties_keys(properties_path, updates):
@@ -8604,10 +8714,10 @@ def _set_properties_keys(properties_path, updates):
     for line in lines:
         key = line.split('=', 1)[0].strip() if '=' in line and not line.lstrip().startswith('#') else None
         if key in pending:
-            out.append(f'{key}={pending.pop(key)}')
+            out.append(f'{key}={_one_line(pending.pop(key))}')
         else:
             out.append(line)
-    out.extend(f'{k}={v}' for k, v in pending.items())
+    out.extend(f'{k}={_one_line(v)}' for k, v in pending.items())
     properties_path.write_text('\n'.join(out) + '\n', encoding='utf-8')
 
 
@@ -9005,6 +9115,76 @@ def safe_extractall(zipf, dest_dir, skip=None):
             path = Path(dest_dir) / info.filename
             if path.is_file():
                 path.chmod(path.stat().st_mode | 0o111)
+
+
+class ServerBusy(Exception):
+    """A server's files cannot be worked on right now; the text says why."""
+
+
+@app.errorhandler(ServerBusy)
+def _server_busy_response(error):
+    return api_error(str(error), 409)
+
+
+@contextmanager
+def exclusive_server_files(server_id, reason, stop=False):
+    """
+    Hold a server's files for work done outside the job queue.
+
+    Takes the same per-server lock the job queue uses, so it cannot overlap a
+    backup, restore or delete, and keeps the server from being started until
+    the block ends.
+
+    Args:
+        reason: Completes "…while <reason> is in progress".
+        stop: Stop a running server first instead of refusing.
+
+    Raises ServerBusy (a 409 for the client) if a job holds the server, or if
+    it is running and stop is not set.
+    """
+    lock = job_manager.server_lock(server_id)
+    if not lock.acquire(blocking=False):
+        raise ServerBusy('Another task is working on this server. Try again when it has finished.')
+    try:
+        with server_manager.maintenance(server_id, reason):
+            instance = server_manager.servers.get(server_id)
+            if stop:
+                server_manager.stop_and_wait(server_id)
+            elif instance and instance.is_running():
+                raise ServerBusy('The server must be stopped first')
+            yield
+    finally:
+        lock.release()
+
+
+def with_exclusive_server_files(reason):
+    """Route decorator form of exclusive_server_files(); goes under
+    @server_access_required."""
+    def decorator(f):
+        @wraps(f)
+        def wrapper(server_id, *args, **kwargs):
+            with exclusive_server_files(server_id, reason):
+                return f(server_id, *args, **kwargs)
+        return wrapper
+    return decorator
+
+
+@contextmanager
+def replacing_file(dest_path):
+    """
+    Yield a temporary path beside dest_path and move it into place at the end.
+
+    Whatever dest_path held survives a failed or rejected write: the move is
+    skipped if the block raises or has removed the temporary file.
+    """
+    dest_path = Path(dest_path)
+    tmp_path = dest_path.with_name(f'.{uuid.uuid4().hex}.part')
+    try:
+        yield tmp_path
+        if tmp_path.exists():
+            os.replace(tmp_path, dest_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def reject_if_not_zip(saved_path):
@@ -10669,7 +10849,7 @@ def _generate_server_properties(custom_properties, server_name='A Minecraft Serv
     ]
     
     for key, value in sorted(default_properties.items()):
-        lines.append(f'{key}={value}')
+        lines.append(f'{_one_line(key)}={_one_line(value)}')
 
     return '\n'.join(lines) + '\n'
 
@@ -10717,7 +10897,10 @@ def create_server():
     a wizard-created one are provisioned by exactly the same code.
     """
     user_id, user = get_current_user()
-    return _provision_server(request.get_json() or {}, user_id, user)
+    data = request.get_json()
+    if not isinstance(data, dict):
+        return api_error('A JSON object is required', 400)
+    return _provision_server(data, user_id, user)
 
 
 def _provision_server(data, user_id, user):
@@ -10762,8 +10945,8 @@ def _provision_server(data, user_id, user):
         wizards need the serverId back immediately, and the work is only a
         row plus a local file copy.
     """
-    name = data.get('name', 'New Server')
-    server_path = data.get('serverPath', '')
+    name = str(data.get('name') or '').strip() or 'New Server'
+    server_path = data.get('serverPath') or ''
     # Reject server paths outside SERVERS_DIR — a user-controlled base directory
     # would let the per-server file routes read/write anywhere on disk (RCE).
     if server_path:
@@ -10778,14 +10961,25 @@ def _provision_server(data, user_id, user):
         conflict = server_path_conflict(server_path)
         if conflict:
             return api_error(f'That directory is already in use by server: {conflict}', 400)
-    java_args = data.get('javaArgs', DEFAULT_JAVA_ARGS)
-    category = data.get('category', 'unmodded')
+    java_args = data.get('javaArgs') or DEFAULT_JAVA_ARGS
+    category = data.get('category') or 'unmodded'
+    if category not in SERVER_CATEGORIES:
+        return api_error(f'category must be one of: {", ".join(SERVER_CATEGORIES)}', 400)
     executable = 'server.sh' if category == 'bedrock' else 'server.jar'
     server_engine = data.get('serverEngine')  # New: engine (paper, folia, etc.)
     server_type = data.get('serverType') or server_engine  # Backward compat
     version = data.get('version')
     download_jar = data.get('downloadJar', False)
-    server_properties = data.get('serverProperties', {})  # Server properties from form
+    server_properties = data.get('serverProperties') or {}  # Server properties from form
+    if not isinstance(server_properties, dict):
+        return api_error('serverProperties must be an object', 400)
+    if 'server-port' in server_properties and not _parse_port(server_properties['server-port']):
+        return api_error('server-port must be a number between 1 and 65535', 400)
+    # An admin may point a new server at a directory left behind by an old one;
+    # its server.properties is kept unless the request brings its own.
+    keeps_properties = bool(
+        server_path and not server_properties
+        and (Path(server_path) / 'server.properties').exists())
     
     # Check action policy for server creation
     is_admin = group_manager.is_admin_group(user.get('groupId'))
@@ -10801,7 +10995,7 @@ def _provision_server(data, user_id, user):
         # deploy (templates never carry a port) and every portless create
         # landed on the same one. Claim the first free port instead; it then
         # goes through the same duplicate check as a requested one (issue #119).
-        if server_properties and category != 'bedrock' and 'server-port' not in server_properties:
+        if category != 'bedrock' and not keeps_properties and 'server-port' not in server_properties:
             used_ports = server_manager.get_all_used_ports()
             free_port = next((p for p in range(25565, 65536) if str(p) not in used_ports), None)
             if free_port is None:
@@ -10809,14 +11003,9 @@ def _provision_server(data, user_id, user):
             server_properties = {**server_properties, 'server-port': str(free_port)}
 
         if 'server-port' in server_properties:
-            new_port = str(server_properties['server-port'])
-            existing_ports = server_manager.get_all_server_ports()
-
-            for other_server_id, port in existing_ports.items():
-                if port == new_port:
-                    other_server_config = server_manager.get_server_config(other_server_id)
-                    other_server_name = other_server_config.get('name', 'Unknown Server') if other_server_config else 'Unknown Server'
-                    return api_error(f'Port {new_port} is already in use by server: {other_server_name}', 400)
+            conflict = _find_port_conflict((_parse_port(server_properties['server-port']),))
+            if conflict:
+                return api_error(f'Port {conflict[0]} is already in use by server: {conflict[1]}', 400)
 
         # Create server locally. This is fast (DB row + a local JAR copy + a couple of
         # config files) and is invoked from several frontend wizards that expect a
@@ -10884,7 +11073,8 @@ def _provision_server(data, user_id, user):
 
         # Create eula.txt for convenience
         eula_path = server_dir / 'eula.txt'
-        eula_path.write_text('# By setting this to TRUE, you agree to the Minecraft EULA\neula=false\n')
+        if not eula_path.exists():
+            eula_path.write_text('# By setting this to TRUE, you agree to the Minecraft EULA\neula=false\n')
 
         # Create server.properties with the provided settings
         if server_properties:
@@ -11001,20 +11191,20 @@ def setup_bedrock_server(server_id):
     #
     # Checking here, before the thread starts, means a clash is a plain 400
     # rather than a failure buried in the progress feed after a ~100MB download.
-    def _port_or_none(value):
-        try:
-            port = int(str(value).strip())
-        except (TypeError, ValueError):
-            return None
-        return port if 1 <= port <= 65535 else None
-
-    port_v4 = _port_or_none(server_properties.get('server-port', 19132))
+    # Run again on an installed server this is an update: it keeps the ports and
+    # every setting the request does not mention.
+    is_update = (server_dir / 'bedrock_server').exists()
+    current_ports = server_manager.get_server_ports(server_id)
+    port_v4 = _parse_port(server_properties.get(
+        'server-port', current_ports.get('server-port', 19132)))
     if port_v4 is None:
         return api_error('server-port must be a number between 1 and 65535', 400)
 
     requested_v6 = server_properties.get('server-portv6')
+    if requested_v6 is None and str(port_v4) == current_ports.get('server-port'):
+        requested_v6 = current_ports.get('server-portv6')
     v6_derived = requested_v6 is None
-    port_v6 = _port_or_none(port_v4 + 1) if v6_derived else _port_or_none(requested_v6)
+    port_v6 = _parse_port(port_v4 + 1) if v6_derived else _parse_port(requested_v6)
     if port_v6 is None:
         # Say which port the caller actually has control over.
         return api_error(
@@ -11032,6 +11222,11 @@ def setup_bedrock_server(server_id):
         else:
             detail = ''
         return api_error(f'Port {port}{detail} is already in use by server: {owner}', 400)
+
+    # The worker checks this again; asked here too so that the usual case is a
+    # plain error instead of a failure in the progress feed.
+    with exclusive_server_files(server_id, 'the Bedrock setup'):
+        pass
 
     # Initialize progress
     jar_bucket.set_progress(progress_id, {
@@ -11267,8 +11462,7 @@ def setup_bedrock_server(server_id):
                 '',
             ]
             for key, value in bedrock_props.items():
-                # Strip control chars so a value can't inject extra properties lines
-                lines.append(f'{key}=' + re.sub(r'[\x00-\x1f\x7f]', '', str(value)))
+                lines.append(f'{key}={_one_line(value)}')
 
             # Re-check under the lock and write while still holding it. The
             # request-time check above happened before a multi-minute download,
@@ -11282,7 +11476,16 @@ def setup_bedrock_server(server_id):
                     raise Exception(
                         f'Port {port} was taken by server "{owner}" while this server '
                         f'was downloading. Delete this server and create it again on a free port.')
-                properties_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+                if is_update and properties_path.exists():
+                    keep = {'server-port', 'server-portv6', *server_properties}
+                    if 'white-list' in server_properties:
+                        keep.add('allow-list')
+                    if 'serverName' in data:
+                        keep.add('server-name')
+                    _set_properties_keys(
+                        properties_path, {k: v for k, v in bedrock_props.items() if k in keep})
+                else:
+                    properties_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
             
             # Update server config with the correct executable
             server_manager.update_server(server_id, executable='server.sh', version='latest')
@@ -11310,7 +11513,14 @@ def setup_bedrock_server(server_id):
                 error=f'Bedrock setup failed: {str(e)}',
             )
     
-    thread = threading.Thread(target=do_bedrock_setup, daemon=True)
+    def run_bedrock_setup():
+        try:
+            with exclusive_server_files(server_id, 'the Bedrock setup'):
+                do_bedrock_setup()
+        except ServerBusy as e:
+            jar_bucket.update_progress(progress_id, status='error', error=str(e))
+
+    thread = threading.Thread(target=run_bedrock_setup, daemon=True)
     thread.start()
 
     return api_success(progressId=progress_id, message='Starting Bedrock server setup...')
@@ -11325,15 +11535,16 @@ def import_server():
 
     Args:
         Multipart body: 'file' — a .zip of the server folder. Form fields:
-            'name' (default 'Imported Server'), 'executableName' (the JAR or
-            launcher inside the archive; auto-detected when blank),
+            'name' (blank takes the archive's own), 'executableName' (the
+            name of the JAR in the archive; auto-detected when blank),
             'javaArgs' (default DEFAULT_JAVA_ARGS), 'category' ('unmodded',
-            'modded' or 'bedrock'; default 'unmodded'), 'port' (default
-            '25565') and 'engine'.
+            'modded' or 'bedrock'; default 'unmodded'), 'port' (blank keeps
+            the archive's) and 'engine'.
 
     Returns:
         200 {'success': True, 'serverId': ...}, plus 'pendingApproval' and a
-        message when the serverCreate policy holds it for approval; 400 if
+        message when the serverCreate policy holds it for approval and
+        'warning' when its port was taken and it was given another; 400 if
         the upload is missing, is not a .zip, or the extraction/registration
         fails; 500 on an unexpected error.
 
@@ -11356,12 +11567,16 @@ def import_server():
     if not file.filename.endswith('.zip'):
         return api_error('File must be a ZIP archive', 400)
 
-    name = request.form.get('name', 'Imported Server')
+    name = request.form.get('name', '').strip()
     executable_name = request.form.get('executableName', '').strip()
     java_args = request.form.get('javaArgs', DEFAULT_JAVA_ARGS)
     category = request.form.get('category', 'unmodded')
-    port = request.form.get('port', '25565').strip()
+    port = request.form.get('port', '').strip() or None
     engine = request.form.get('engine', '').strip() or None
+    if category not in SERVER_CATEGORIES:
+        return api_error(f'category must be one of: {", ".join(SERVER_CATEGORIES)}', 400)
+    if port and not _parse_port(port):
+        return api_error('port must be a number between 1 and 65535', 400)
     
     # Check action policy for server creation
     is_admin = group_manager.is_admin_group(user.get('groupId'))
@@ -11389,6 +11604,10 @@ def import_server():
         
         if success:
             response = {'success': True, 'serverId': result}
+            port_note = server_manager.settle_port(result, port)
+            if port_note:
+                response['warning'] = port_note
+            name = (server_manager.get_server_config(result) or {}).get('name', name)
             if not approved:
                 response['pendingApproval'] = True
                 response['message'] = 'Server imported and pending admin approval'
@@ -11410,13 +11629,15 @@ def import_server():
 @app.route('/api/servers/<server_id>/import-world', methods=['POST'])
 @server_access_required
 @limiter.limit("5 per 15 minutes")
+@with_exclusive_server_files('a world import')
 def import_world(server_id):
     """
-    Import a world ZIP into an existing server as its world/ folder.
+    Import a world ZIP into an existing server as its world folder, the one
+    named by level-name in server.properties.
 
-    Handles the three shapes uploads come in: level.dat at the archive root,
-    a nested directory containing level.dat, or a single top-level directory
-    taken as the world when no level.dat is found.
+    level.dat may sit at the archive root or in a folder at any depth. With
+    several candidates the one named like the server's world wins, then the
+    shallowest that is not a separate Nether/End folder.
 
     Args:
         server_id: Target server (path param).
@@ -11425,18 +11646,16 @@ def import_world(server_id):
     Returns:
         200 api_success(); 400 for a missing/non-zip file, a corrupt archive,
         a ZIP whose members fail containment validation, or one with no
-        locatable world; 404 if the server does not exist; 500 otherwise.
+        locatable world; 404 if the server does not exist; 409 if it is
+        running or another task holds it; 500 otherwise.
 
     Side effects:
-        **Destructive** — an existing world/ directory is deleted outright
-        before the import is written, and there is no undo. Should only be
-        run against a stopped server; the world is not hot-swappable and a
-        running server holds the region files open. Every member is checked
-        with validate_zip_members() before anything is written (issue #14),
-        so traversal, absolute and symlink members are rejected while the
-        target is still empty. The upload lands in uploads/ and is removed in
-        a finally block; the scratch directory _world_import_tmp/ is created
-        inside the server folder and cleaned up on all paths.
+        **Destructive** — the existing world is replaced and there is no undo.
+        That happens last: the archive is checked, unpacked to a scratch
+        directory inside the server folder and searched for level.dat first,
+        and the old world is moved aside until the new one is in place. The
+        upload lands in uploads/; both it and the scratch directory are
+        removed on all paths.
     """
     if 'file' not in request.files:
         return api_error('No file uploaded', 400)
@@ -11449,7 +11668,12 @@ def import_world(server_id):
     if not server_config:
         return api_error('Server not found', 404)
 
+    try:
+        world_dir = _world_directory(server_id)
+    except ValueError as e:
+        return api_error(str(e), 400)
     server_path = Path(server_config['serverPath']).resolve()
+    scratch = server_path / f'{RESTORE_STAGING_PREFIX}{uuid.uuid4().hex}'
     filename = secure_filename(file.filename)
     # Unique per request: two uploads of e.g. "world.zip" used to share one
     # temp file and overwrite — or delete — each other's.
@@ -11458,77 +11682,34 @@ def import_world(server_id):
     try:
         file.save(str(temp_path))
 
+        unpacked = scratch / 'new'
+        unpacked.mkdir(parents=True)
         with zipfile.ZipFile(temp_path, 'r') as zipf:
-            _infos = zipf.infolist()
-            names = [i.filename for i in _infos]
+            try:
+                safe_extractall(zipf, unpacked)
+            except ValueError as e:
+                return api_error(f'Invalid ZIP: {e}', 400)
 
-            # Determine the structure of the world ZIP
-            top_level_items = set()
-            for n in names:
-                part = n.split('/')[0]
-                if part:
-                    top_level_items.add(part)
+        candidates = [p.parent for p in unpacked.rglob('level.dat') if p.is_file()]
+        if not candidates:
+            return api_error('Could not locate a valid world in the ZIP (level.dat not found)', 400)
+        # A Spigot/Paper backup has world, world_nether and world_the_end side
+        # by side, each with a level.dat of its own.
+        imported = min(candidates, key=lambda p: (
+            p.name != world_dir.name,
+            p.name.endswith(('_nether', '_the_end')),
+            len(p.parts), p.name))
 
-            if 'level.dat' in names:
-                # World files are at ZIP root → extract into world/ subfolder
-                world_dir = server_path / 'world'
-                # Reject traversal/symlink members and members whose resolved
-                # target would land outside world_dir (issue #14) — and do it
-                # before the existing world is removed, so a rejected archive
-                # costs the operator nothing (issue #99).
-                try:
-                    validate_zip_members(zipf, world_dir)
-                except ValueError as e:
-                    return api_error(f'Invalid ZIP: {e}', 400)
-                if world_dir.exists():
-                    shutil.rmtree(world_dir)
-                world_dir.mkdir()
-                for member in names:
-                    if member.endswith('/'):
-                        continue
-                    target = world_dir / member
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with zipf.open(member) as src, open(target, 'wb') as dst:
-                        shutil.copyfileobj(src, dst)
-            else:
-                # Extract to a temp directory, then locate the world folder
-                tmp_dir = server_path / '_world_import_tmp'
-                if tmp_dir.exists():
-                    shutil.rmtree(tmp_dir)
-                tmp_dir.mkdir()
-                try:
-                    validate_zip_members(zipf, tmp_dir)
-                except ValueError as e:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
-                    return api_error(f'Invalid ZIP: {e}', 400)
-                for _info in _infos:
-                    if not _info.filename.endswith('/'):
-                        zipf.extract(_info, tmp_dir)
-
-                # Find a directory that contains level.dat
-                world_found = None
-                for candidate in tmp_dir.iterdir():
-                    if candidate.is_dir() and (candidate / 'level.dat').exists():
-                        world_found = candidate
-                        break
-
-                if world_found:
-                    target_world = server_path / 'world'
-                    if target_world.exists():
-                        shutil.rmtree(target_world)
-                    shutil.move(str(world_found), str(target_world))
-                elif len(top_level_items) == 1:
-                    # Single top-level directory — use it as the world
-                    single = tmp_dir / list(top_level_items)[0]
-                    target_world = server_path / 'world'
-                    if target_world.exists():
-                        shutil.rmtree(target_world)
-                    shutil.move(str(single), str(target_world))
-                else:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
-                    return api_error('Could not locate a valid world in the ZIP (level.dat not found)', 400)
-
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+        old_world = scratch / 'old'
+        world_dir.parent.mkdir(parents=True, exist_ok=True)
+        if world_dir.exists():
+            world_dir.rename(old_world)
+        try:
+            imported.rename(world_dir)
+        except OSError:
+            if old_world.exists():
+                old_world.rename(world_dir)
+            raise
 
         return api_success()
     except zipfile.BadZipFile:
@@ -11536,12 +11717,13 @@ def import_world(server_id):
     except Exception as e:
         return api_error(str(e), 500)
     finally:
-        if temp_path.exists():
-            temp_path.unlink()
+        temp_path.unlink(missing_ok=True)
+        shutil.rmtree(scratch, ignore_errors=True)
 
 @app.route('/api/servers/<server_id>/upload-jar', methods=['POST'])
 @server_access_required
 @limiter.limit("10 per 15 minutes")
+@with_exclusive_server_files('a JAR upload')
 def upload_custom_jar(server_id):
     """Upload a custom JAR file for a server"""
     if 'file' not in request.files:
@@ -11891,6 +12073,7 @@ def save_canned_commands(server_id):
 
 @app.route('/api/servers/<server_id>/change-version', methods=['POST'])
 @server_access_required
+@with_exclusive_server_files('a version change')
 def change_server_version(server_id):
     """Change the server version.
 
@@ -11916,9 +12099,14 @@ def change_server_version(server_id):
     if not server_config:
         return api_error('Server not found', 404)
 
+    if server_config.get('category') == 'bedrock':
+        # This route only swaps server.jar; for Bedrock it used to record the
+        # new version and leave the old build in place.
+        return api_error('Changing the version of a Bedrock server is not supported here', 400)
+
     server_dir = Path(server_config.get('serverPath', ''))
     managed_conf = server_manager._read_managed_conf(server_dir)
-    current_version = managed_conf.get('Version', server_config.get('version', ''))
+    current_version = managed_conf.get('Version') or server_config.get('version') or ''
 
     current_modern = mc_version_is_modern(current_version)
     new_modern = mc_version_is_modern(new_version)
@@ -11958,11 +12146,6 @@ def change_server_version(server_id):
             f'loss or world corruption. A backup has been created automatically.'
         )
 
-    # Check if server is running
-    instance = server_manager.servers.get(server_id)
-    if instance and instance.is_running():
-        return api_error('Server must be stopped before changing version', 400)
-    
     # Always create a safety backup before changing versions. World conversions
     # (Legacy -> Modern) are one-way and downgrades can corrupt data, so a backup
     # is mandatory — if it fails, abort the version change.
@@ -11975,29 +12158,14 @@ def change_server_version(server_id):
         backup_name = f'pre-version-change-{timestamp}.zip'
         backup_path = backup_dir / backup_name
 
-        # Create the backup
-        with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED,
-                             compresslevel=6) as zipf:
-            file_count = 0
-            for root, dirs, files in os.walk(server_dir):
-                for file in files:
-                    file_path = Path(root) / file
-                    arcname = file_path.relative_to(server_dir)
-                    zipf.write(file_path, arcname)
-                    file_count += 1
-            zipf.writestr('backup_manifest.json', json.dumps({
-                'type': 'full', 'created': timestamp, 'file_count': file_count
-            }))
-
-        bk_size = backup_path.stat().st_size
-        ok, checksum, _ = verify_backup_file(backup_path)
+        bk_size, checksum = write_server_backup(server_dir, backup_path)
         backup_scheduler._log_backup_event(server_id, {
             'type': 'pre-version-change',
             'backupName': backup_name,
             'size': bk_size,
             'is_incremental': False,
             'compressionLevel': 6,
-            'verified': ok,
+            'verified': True,
             'checksum': checksum,
             'success': True
         })
@@ -12007,22 +12175,19 @@ def change_server_version(server_id):
     # Copy the new version JAR into the server directory (download first if needed)
     engine = managed_conf.get('Engine', server_config.get('serverType', 'vanilla'))
     server_type = engine.lower() if engine else 'vanilla'
-    is_bedrock = server_config.get('category') == 'bedrock'
-    executable = server_config.get('executable', 'server.sh' if is_bedrock else 'server.jar')
-    jar_dest = server_dir / executable
+    jar_dest = server_dir / 'server.jar'
 
-    if not is_bedrock:
-        # Try local copy first; if the JAR isn't cached, download it from upstream
+    # Try local copy first; if the JAR isn't cached, download it from upstream
+    jar_ok, jar_msg = jar_manager.copy_jar_to_server(server_type, new_version, jar_dest)
+    if not jar_ok:
+        dl_result = jar_bucket.download_jar(server_type, new_version)
+        if not dl_result.get('success'):
+            return api_error(
+                f'Failed to download {server_type} {new_version} JAR: {dl_result.get("error", "Unknown error")}', 500)
+        # Now copy the freshly-downloaded JAR
         jar_ok, jar_msg = jar_manager.copy_jar_to_server(server_type, new_version, jar_dest)
         if not jar_ok:
-            dl_result = jar_bucket.download_jar(server_type, new_version)
-            if not dl_result.get('success'):
-                return api_error(
-                    f'Failed to download {server_type} {new_version} JAR: {dl_result.get("error", "Unknown error")}', 500)
-            # Now copy the freshly-downloaded JAR
-            jar_ok, jar_msg = jar_manager.copy_jar_to_server(server_type, new_version, jar_dest)
-            if not jar_ok:
-                return api_error(f'Downloaded JAR but failed to copy to server: {jar_msg}', 500)
+            return api_error(f'Downloaded JAR but failed to copy to server: {jar_msg}', 500)
 
     # Update version in DB and managed.conf
     server_manager.update_server(server_id, version=new_version)
@@ -17399,7 +17564,8 @@ def backup_all_servers():
         tmp_path = Path(tmp.name)
         tmp.close()
         try:
-            with zipfile.ZipFile(tmp_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            with zipfile.ZipFile(tmp_path, 'w', compression=zipfile.ZIP_DEFLATED,
+                                 strict_timestamps=False) as zf:
                 if SERVERS_DIR.exists():
                     for server_dir in sorted(SERVERS_DIR.iterdir()):
                         if not server_dir.is_dir():
@@ -17425,25 +17591,6 @@ def backup_all_servers():
 
     except Exception as e:
         return api_error(str(e), 500)
-
-
-def _stop_server_and_wait(server_id, timeout=60):
-    """Stop a running server and block until its process has actually exited.
-
-    stop_server() only sends `stop` and returns. Callers about to delete or
-    replace the server's directory need the process gone first — otherwise the
-    server keeps saving into files that are being removed underneath it. Kills
-    the process if it has not exited within `timeout` seconds.
-    """
-    inst = server_manager.servers.get(server_id)
-    if not inst or not inst.is_running():
-        return
-    server_manager.stop_server(server_id)
-    deadline = time.time() + timeout
-    while inst.is_running() and time.time() < deadline:
-        time.sleep(0.5)
-    if inst.is_running():
-        server_manager.kill_server(server_id)
 
 
 @app.route('/api/tools/servers/restore-all', methods=['POST'])
@@ -17501,47 +17648,79 @@ def restore_all_servers():
             if not server_ids_in_archive:
                 return api_error('No server directories found in archive (expected servers/<id>/...)', 400)
 
+            # Everything that can be checked is checked before the first server
+            # is touched: past this point the old files are gone.
+            bad_member = zf.testzip()
+            if bad_member:
+                return api_error(f'The archive is damaged at {bad_member}. Nothing was changed.', 400)
+            needed = sum(info.file_size for info in zf.infolist())
+            SERVERS_DIR.mkdir(parents=True, exist_ok=True)
+            free = shutil.disk_usage(SERVERS_DIR).free
+            if needed > free:
+                return api_error(
+                    f'Not enough disk space: the archive needs {needed / 1024**3:.1f} GB, '
+                    f'{free / 1024**3:.1f} GB is free. Nothing was changed.', 400)
+
+            affected = set(server_ids_in_archive)
             if mode == 'replace':
-                # Stop all running servers — and wait for them to exit — then
-                # wipe SERVERS_DIR (issue #112)
-                for sid in list(server_manager.servers.keys()):
-                    _stop_server_and_wait(sid)
-                if SERVERS_DIR.exists():
-                    shutil.rmtree(SERVERS_DIR)
-                SERVERS_DIR.mkdir(parents=True, exist_ok=True)
-                # Their directories are gone, so servers that are not coming
-                # back from the archive must lose their rows too; left behind
-                # they would be listed with nothing on disk behind them.
-                for sid in server_manager.get_all_server_ids():
-                    if sid not in server_ids_in_archive:
-                        server_manager.delete_server(sid)
-            else:
-                # Merge: stop only the servers that will be overwritten
-                for sid in server_ids_in_archive:
-                    _stop_server_and_wait(sid)
-                    target = SERVERS_DIR / sid
-                    if target.exists():
-                        shutil.rmtree(target)
+                affected.update(server_manager.get_all_server_ids())
+            with ExitStack() as held:
+                # Take every server before stopping any, so that one busy
+                # server refuses the restore instead of interrupting it.
+                for sid in sorted(affected):
+                    lock = job_manager.server_lock(sid)
+                    if not lock.acquire(blocking=False):
+                        raise ServerBusy(f'Another task is working on server {sid}. '
+                                         'Try again when it has finished.')
+                    held.callback(lock.release)
+                    held.enter_context(server_manager.maintenance(sid, 'a restore of all servers'))
+                for sid in sorted(affected):
+                    server_manager.stop_and_wait(sid)
 
-            # Extract (only members under a validated server id)
-            for name in zf.namelist():
-                parts = Path(name).parts
-                if (len(parts) >= 2 and parts[0] == 'servers'
-                        and parts[1] in server_ids_in_archive):
-                    # Security: prevent path traversal. A real containment
-                    # check — the string-prefix test this replaced also passed
-                    # siblings such as "<SERVERS_DIR>-old".
-                    relative = Path(*parts[1:])
-                    if not is_safe_path(SERVERS_DIR, relative):
-                        skipped.append(name)
-                        continue
-                    dest = SERVERS_DIR / relative
+                if mode == 'replace':
+                    # Emptied rather than removed: it can be a mount point.
+                    for entry in SERVERS_DIR.iterdir():
+                        if entry.is_dir() and not entry.is_symlink():
+                            shutil.rmtree(entry)
+                        else:
+                            entry.unlink()
+                    # Their directories are gone, so servers that are not coming
+                    # back from the archive must lose their rows too; left behind
+                    # they would be listed with nothing on disk behind them.
+                    for sid in server_manager.get_all_server_ids():
+                        if sid not in server_ids_in_archive:
+                            server_manager.delete_server(sid)
+                else:
+                    for sid in server_ids_in_archive:
+                        target = SERVERS_DIR / sid
+                        if target.exists():
+                            shutil.rmtree(target)
 
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    if not name.endswith('/'):
-                        with zf.open(name) as src, open(dest, 'wb') as dst:
-                            shutil.copyfileobj(src, dst)
-                        restored.append(name)
+                # Extract (only members under a validated server id)
+                for info in zf.infolist():
+                    name = info.filename
+                    parts = Path(name).parts
+                    if (len(parts) >= 2 and parts[0] == 'servers'
+                            and parts[1] in server_ids_in_archive):
+                        # Security: prevent path traversal. A real containment
+                        # check — the string-prefix test this replaced also passed
+                        # siblings such as "<SERVERS_DIR>-old".
+                        relative = Path(*parts[1:])
+                        if not is_safe_path(SERVERS_DIR, relative):
+                            skipped.append(name)
+                            continue
+                        dest = SERVERS_DIR / relative
+
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        if info.is_dir():
+                            dest.mkdir(exist_ok=True)
+                        else:
+                            with zf.open(info) as src, open(dest, 'wb') as dst:
+                                shutil.copyfileobj(src, dst)
+                            # Bedrock's launcher and binary need their execute bit.
+                            if (info.external_attr >> 16) & 0o100:
+                                dest.chmod(dest.stat().st_mode | 0o111)
+                            restored.append(name)
 
         # The archive carries directories only. Without a servers row a
         # restored server is on disk but absent from the server list.
@@ -17558,6 +17737,8 @@ def restore_all_servers():
             'filesSkipped': len(skipped)
         })
 
+    except ServerBusy:
+        raise
     except zipfile.BadZipFile:
         return api_error('Corrupt or invalid ZIP archive', 400)
     except Exception as e:
