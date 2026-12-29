@@ -46,6 +46,8 @@ RELEASE_REPO="TwiStarSystems/MServer"
 # backups/, uploads/, tools/, configs/, venv/) is never in this list.
 APP_FILES="server.py api_manager.py db.py requirements.txt version .env.example install.sh nginx.conf README.md LICENSE"
 APP_DIRS="public"
+# ...except these, which the operator's use of the panel puts inside APP_DIRS.
+KEEP_PATHS="public/resourcepacks public/favicons"
 # Newest-first list of Java majors we try to install (matches install.sh).
 JAVA_VERSIONS="25 24 23 22 21"
 
@@ -164,7 +166,7 @@ cmd_status() {
         echo "  Reboot required:  $([ "$rr" -eq 1 ] && echo yes || echo no)"
         echo "  Kernel:           $kernel"
         echo "  Java:             $java"
-        [ -n "$job" ] && echo "  Running job:      $job"
+        if [ -n "$job" ]; then echo "  Running job:      $job"; fi
     fi
 }
 
@@ -382,14 +384,25 @@ checkpoint_db() {
 
 # Copy the app's code (never data) from $1 into $2.
 copy_app_tree() {
-    local from="$1" to="$2" f d
+    local from="$1" to="$2" f d keep
     for f in $APP_FILES; do
         [ -f "$from/$f" ] && cp -a "$from/$f" "$to/$f"
     done
     for d in $APP_DIRS; do
         if [ -d "$from/$d" ]; then
+            # Swapped in only once the copy is complete, with the operator's own
+            # files (resource packs, uploaded favicons, download links) kept.
+            rm -rf "${to:?}/$d.new"
+            cp -a "$from/$d" "$to/$d.new"
+            for keep in $KEEP_PATHS; do
+                case "$keep" in "$d"/*) ;; *) continue ;; esac
+                [ -e "$to/$keep" ] || continue
+                rm -rf "${to:?}/$d.new/${keep#"$d"/}"
+                mkdir -p "$(dirname "$to/$d.new/${keep#"$d"/}")"
+                cp -a "$to/$keep" "$to/$d.new/${keep#"$d"/}"
+            done
             rm -rf "${to:?}/$d"
-            cp -a "$from/$d" "$to/$d"
+            mv "$to/$d.new" "$to/$d"
         fi
     done
 }
@@ -602,7 +615,10 @@ cmd_run() {
     [[ "$id" =~ ^[0-9]{14}-[0-9]{1,5}$ ]] || exit 1
 
     exec >>"$LOG_DIR/$id.log" 2>&1
-    trap 'echo $? > "$LOG_DIR/$id.rc"' EXIT
+    # Global, and expanded by the trap: a local is already gone by the time an
+    # EXIT trap runs, which wrote the result to a file no one reads.
+    JOB_RC_FILE="$LOG_DIR/$id.rc"
+    trap 'echo $? > "$JOB_RC_FILE"' EXIT
     echo "=== $(date '+%Y-%m-%d %H:%M:%S %Z') — $action $arg ==="
     case "$action" in
         os-check)            cmd_os_check ;;
