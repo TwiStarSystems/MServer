@@ -132,6 +132,51 @@ def increment_api_stats(key_id=None, endpoint=None, success=True):
 
 # ==================== API Key Management ====================
 
+def _endpoint_name():
+    """The matched route pattern. The statistics table keeps one row per name
+    for good, so it must not be something the caller can vary."""
+    return request.url_rule.rule if request.url_rule else 'unknown'
+
+
+def _clean_key_fields(data):
+    """
+    Validate the settable fields of an API key from a request body.
+
+    Returns a dict of those present. Raises ValueError with a message for the
+    user: these used to be stored as sent, and a rate limit or permission list
+    of the wrong type made every later request with the key fail.
+    """
+    if not isinstance(data, dict):
+        raise ValueError('A JSON object is required')
+    known = (APIPermission.READ, APIPermission.WRITE, APIPermission.ADMIN, APIPermission.CONSOLE)
+    clean = {}
+    if 'name' in data:
+        clean['name'] = str(data['name'] or '').strip()[:100]
+        if not clean['name']:
+            raise ValueError('A name is required')
+    if 'permissions' in data:
+        perms = data['permissions']
+        if not isinstance(perms, list) or not perms or any(p not in known for p in perms):
+            raise ValueError(f'permissions must be a list of: {", ".join(known)}')
+        clean['permissions'] = perms
+    for field, high in (('rateLimit', 100000), ('expiresDays', 36500)):
+        if field not in data:
+            continue
+        if field == 'expiresDays' and data[field] in (None, '', 0):
+            clean[field] = None
+            continue
+        try:
+            value = int(data[field])
+        except (TypeError, ValueError):
+            value = 0
+        if not 1 <= value <= high:
+            raise ValueError(f'{field} must be a whole number from 1 to {high}')
+        clean[field] = value
+    if 'active' in data:
+        clean['active'] = bool(data['active'])
+    return clean
+
+
 def generate_api_key():
     """Generate a secure API key."""
     return f"msc_{secrets.token_urlsafe(32)}"
@@ -370,7 +415,7 @@ def require_api_key(permissions=None):
             # with it). Built by hand instead; still gets 'success': False.
 
             if not api_key:
-                increment_api_stats(endpoint=request.path, success=False)
+                increment_api_stats(endpoint=_endpoint_name(), success=False)
                 return jsonify({
                     'success': False,
                     'error': 'API key required',
@@ -380,7 +425,7 @@ def require_api_key(permissions=None):
             # Validate key
             key_data = validate_api_key(api_key)
             if not key_data:
-                increment_api_stats(endpoint=request.path, success=False)
+                increment_api_stats(endpoint=_endpoint_name(), success=False)
                 return jsonify({
                     'success': False,
                     'error': 'Invalid API key',
@@ -392,7 +437,7 @@ def require_api_key(permissions=None):
                 key_permissions = key_data.get('permissions', [])
                 if APIPermission.ADMIN not in key_permissions:
                     if not any(p in key_permissions for p in permissions):
-                        increment_api_stats(key_id=key_data['id'], endpoint=request.path, success=False)
+                        increment_api_stats(key_id=key_data['id'], endpoint=_endpoint_name(), success=False)
                         return jsonify({
                             'success': False,
                             'error': 'Insufficient permissions',
@@ -412,7 +457,7 @@ def require_api_key(permissions=None):
                 return resp
 
             if not allowed:
-                increment_api_stats(key_id=key_data['id'], endpoint=request.path, success=False)
+                increment_api_stats(key_id=key_data['id'], endpoint=_endpoint_name(), success=False)
                 return jsonify({
                     'success': False,
                     'error': 'Rate limit exceeded',
@@ -423,7 +468,7 @@ def require_api_key(permissions=None):
             g.api_key = key_data
 
             # Track stats
-            increment_api_stats(key_id=key_data['id'], endpoint=request.path, success=True)
+            increment_api_stats(key_id=key_data['id'], endpoint=_endpoint_name(), success=True)
 
             return f(*args, **kwargs)
         return decorated_function
@@ -450,7 +495,10 @@ def api_create_key():
     if err:
         return err
 
-    data = request.get_json() or {}
+    try:
+        data = _clean_key_fields(request.get_json(silent=True) or {})
+    except ValueError as e:
+        return api_error(str(e), 400)
     name = data.get('name', 'Unnamed Key')
     permissions = data.get('permissions', [APIPermission.READ])
     rate_limit = data.get('rateLimit', 60)
@@ -480,11 +528,15 @@ def api_update_key(key_id):
     if err:
         return err
 
-    data = request.get_json() or {}
+    try:
+        data = _clean_key_fields(request.get_json(silent=True) or {})
+    except ValueError as e:
+        return api_error(str(e), 400)
     updated = update_api_key(key_id, data)
 
     if not updated:
         return api_error('API key not found', 404)
+    updated.pop('keyHash', None)
 
     return api_success(message='API key updated', key=updated)
 
