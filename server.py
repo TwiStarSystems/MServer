@@ -8439,10 +8439,11 @@ class JobManager:
     def _emit(self, event, job):
         """Emit a job event to the owner's user room and the admins room."""
         try:
+            # One emit to both rooms: an admin who started the job is in both,
+            # and would be told twice by two.
             owner = job.get('createdBy')
-            if owner:
-                self.socketio.emit(event, {'job': job}, to=f'user_{owner}')
-            self.socketio.emit(event, {'job': job}, to='admins')
+            rooms = ['admins'] + ([f'user_{owner}'] if owner else [])
+            self.socketio.emit(event, {'job': job}, to=rooms)
         except Exception as e:
             print(f"[JobManager] emit failed for {event}: {e}")
 
