@@ -1031,7 +1031,8 @@ function renderServerList() {
       'starting': 'status-starting',
       'running': 'status-running',
       'stopping': 'status-stopping',
-      'unresponsive': 'status-unresponsive'
+      'unresponsive': 'status-unresponsive',
+      'restarting': 'status-starting'
     };
     
     const statusTexts = {
@@ -1039,7 +1040,8 @@ function renderServerList() {
       'starting': 'Starting...',
       'running': server.port ? `Running - ${escapeHtml(String(server.port))}` : 'Running',
       'stopping': 'Stopping...',
-      'unresponsive': 'Unresponsive'
+      'unresponsive': 'Unresponsive',
+      'restarting': 'Crashed - restarting...'
     };
     
     return `
@@ -1192,7 +1194,8 @@ function updateServerStatus(status, isRunning) {
     'starting': 'status-starting',
     'running': 'status-running',
     'stopping': 'status-stopping',
-    'unresponsive': 'status-unresponsive'
+    'unresponsive': 'status-unresponsive',
+    'restarting': 'status-starting'
   };
   
   const statusTexts = {
@@ -1200,16 +1203,19 @@ function updateServerStatus(status, isRunning) {
     'starting': 'Starting...',
     'running': 'Running',
     'stopping': 'Stopping...',
-    'unresponsive': 'Unresponsive'
+    'unresponsive': 'Unresponsive',
+    'restarting': 'Crashed, restarting shortly (Stop cancels)'
   };
   
   indicator.className = statusClasses[status] || 'status-stopped';
   text.textContent = statusTexts[status] || 'Unknown';
   
   // Button states based on status
-  const canStart = status === 'stopped';
+  // 'restarting': crashed, waiting for its automatic restart. No process yet,
+  // so it can be started right away or stopped (which cancels the restart).
+  const canStart = status === 'stopped' || status === 'restarting';
   const canRestart = status === 'running';
-  const canStop = status === 'running' || status === 'unresponsive';
+  const canStop = status === 'running' || status === 'unresponsive' || status === 'restarting';
   const canKill = status === 'starting' || status === 'running' || status === 'stopping' || status === 'unresponsive';
   // Command input additionally requires a live websocket, since commands are sent via socket.emit (issue #21).
   const canCommand = status === 'running' && wsConnected;
@@ -1548,7 +1554,8 @@ async function stopServer() {
     const result = await apiRequest(`/api/servers/${currentServerId}/stop`, { method: 'POST' });
     if (result.pending) return;
     if (result.success) {
-      appendTerminalOutput('Stopping server gracefully...\n');
+      // The message differs when this cancelled a crashed server's restart.
+      appendTerminalOutput(`${result.message || 'Server stopping...'}\n`);
       setTimeout(() => loadServerDetails(), 2000);
     }
   } catch (error) {
@@ -1613,7 +1620,7 @@ async function startAllServers() {
 }
 
 async function stopAllServers() {
-  const runningServers = servers.filter(s => s.status === 'running' || s.status === 'starting');
+  const runningServers = servers.filter(s => ['running', 'starting', 'restarting'].includes(s.status));
   if (runningServers.length === 0) {
     showNotification('No servers are running', 'info');
     return;

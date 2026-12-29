@@ -5378,6 +5378,28 @@ class ServerManager:
         # Set once the panel is shutting down, so nothing starts behind it.
         self.shutting_down = False
 
+    def status_of(self, server_id):
+        """
+        A server's status for the UI.
+
+        Its ServerStatus value, or 'restarting' for one that crashed and is
+        waiting out the delay before its automatic restart. That is no state of
+        the process (there is none), but the operator has to see it to be able
+        to cancel it with Stop.
+        """
+        instance = self.servers.get(server_id)
+        if server_id in self.pending_restarts and not (instance and instance.is_running()):
+            return 'restarting'
+        return instance.get_status().value if instance else ServerStatus.STOPPED.value
+
+    def broadcast_status(self, server_id):
+        """Push status_of() to everyone watching this server."""
+        instance = self.servers.get(server_id)
+        socketio.emit('message', {
+            'type': 'status', 'serverId': server_id, 'status': self.status_of(server_id),
+            'running': bool(instance and instance.is_running()),
+        }, to=f'server_{server_id}', namespace='/')
+
     @contextmanager
     def maintenance(self, server_id, reason):
         """
@@ -5471,7 +5493,7 @@ class ServerManager:
 
             instance = self.servers.get(server_id)
             is_running = instance is not None and instance.is_running()
-            status = instance.get_status().value if instance else ServerStatus.STOPPED.value
+            status = self.status_of(server_id)
 
             port = self.get_server_port(server_id)
 
@@ -6253,6 +6275,7 @@ class ServerManager:
                 self.pending_restarts.discard(server_id)
                 instance = self.servers.get(server_id)
                 if not instance or not instance.is_running():
+                    self.broadcast_status(server_id)
                     return True, "Automatic restart cancelled"
             if server_id not in self.servers:
                 return False, "Server is not running"
@@ -6694,7 +6717,8 @@ class ServerInstance:
             self.online_players = {}
             self._start_notified = False
             self._broadcast({'type': 'info', 'data': f'Server stopped with code {code}\n', 'serverId': self.server_id})
-            self._broadcast({'type': 'status', 'serverId': self.server_id, 'status': self.status.value, 'running': False})
+            # Not self.status: a hung server killed for a restart is 'restarting'.
+            server_manager.broadcast_status(self.server_id)
             # Notify subscribers that the server stopped
             try:
                 cfg = server_manager.get_server_config(self.server_id)
@@ -6948,6 +6972,7 @@ class ServerInstance:
             f'"{name}" {detail}. Restarting automatically (attempt {used} of '
             f'{self.restart_attempts}).')
         server_manager.pending_restarts.add(self.server_id)
+        server_manager.broadcast_status(self.server_id)
         threading.Thread(target=self._delayed_restart, args=(CRASH_RESTART_DELAY_SECONDS,),
                          daemon=True).start()
 
@@ -6970,6 +6995,7 @@ class ServerInstance:
                 return
             ok, msg = server_manager.start_server(self.server_id)
             if not ok:
+                server_manager.broadcast_status(self.server_id)
                 self._note(f'Automatic restart failed: {msg}')
                 self._alert_owner_and_admins(
                     'Automatic restart failed',
@@ -7020,6 +7046,7 @@ class ServerInstance:
                 self._note(f'Failed to kill hung server: {e}')
                 return
             server_manager.pending_restarts.add(self.server_id)
+            server_manager.broadcast_status(self.server_id)
             self._delayed_restart(CRASH_RESTART_DELAY_SECONDS)
         threading.Thread(target=_worker, daemon=True).start()
         return True
@@ -11858,7 +11885,7 @@ def get_server(server_id):
 
     instance = server_manager.servers.get(server_id)
     is_running = instance is not None and instance.is_running()
-    status = instance.get_status().value if instance else ServerStatus.STOPPED.value
+    status = server_manager.status_of(server_id)
 
     # Enrich with managed.conf Engine/Version (authoritative source)
     server_dir = Path(config.get('serverPath', ''))
