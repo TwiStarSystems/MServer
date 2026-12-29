@@ -18589,6 +18589,9 @@ class JarBucketManager:
         longer exists.
         """
         self.cache = self._load_cache()
+        # Held to change self.cache or write it out: requests, refreshes and
+        # jar_download jobs do so from different threads. Never held during a fetch.
+        self._cache_lock = threading.RLock()
         # Download/refresh progress, keyed by a unique progress id. Written from
         # multiple background threads and read by the progress routes, so ALL
         # access goes through the locked helpers below — never touch this dict
@@ -18656,8 +18659,9 @@ class JarBucketManager:
     def _save_cache(self):
         """Save version data to cache file"""
         try:
-            with open(JAR_CACHE_FILE, 'w') as f:
-                json.dump(self.cache, f, indent=2)
+            with self._cache_lock:
+                with replacing_file(JAR_CACHE_FILE) as tmp:
+                    Path(tmp).write_text(json.dumps(self.cache, indent=2), encoding='utf-8')
         except Exception as e:
             print(f"[JarBucket] Error saving cache: {e}")
 
@@ -18778,8 +18782,9 @@ class JarBucketManager:
 
         # Drop cached version lists and resolved download URLs — they were fetched
         # from the old links and may be stale or wrong for the new ones.
-        self.cache = {'lastUpdated': None, 'versions': {}, 'downloadUrls': {}}
-        self._save_cache()
+        with self._cache_lock:
+            self.cache = {'lastUpdated': None, 'versions': {}, 'downloadUrls': {}}
+            self._save_cache()
         return {'success': True, 'errors': []}
 
     def test_links(self, server_type):
@@ -19244,13 +19249,12 @@ class JarBucketManager:
     def _store_cached_url(self, server_type, version, url_info):
         """Persist a resolved download URL into the cache file"""
         cache_key = f'{server_type}::{version}'
-        if 'downloadUrls' not in self.cache:
-            self.cache['downloadUrls'] = {}
-        self.cache['downloadUrls'][cache_key] = {
-            **url_info,
-            'cachedAt': datetime.now().isoformat()
-        }
-        self._save_cache()
+        with self._cache_lock:
+            self.cache.setdefault('downloadUrls', {})[cache_key] = {
+                **url_info,
+                'cachedAt': datetime.now().isoformat()
+            }
+            self._save_cache()
 
     def get_versions(self, server_type, force_refresh=False):
         """
@@ -19283,7 +19287,8 @@ class JarBucketManager:
                 return cached
         
         versions = []
-        
+        loader_map = {}   # forge/neoforge: cached with the list, see below
+
         # Fetch based on server type
         if server_type == 'paper':
             versions = self._fetch_paper_versions('paper')
@@ -19306,9 +19311,7 @@ class JarBucketManager:
             if forge_map:
                 versions = sorted(forge_map.keys(), key=_mc_key, reverse=True)
                 # Persist the resolved map so get_download_info can use it without re-fetching
-                if 'versions' not in self.cache:
-                    self.cache['versions'] = {}
-                self.cache['versions'].setdefault('forge', {})['forge_map'] = forge_map
+                loader_map = {'forge_map': forge_map}
         elif server_type == 'neoforge':
             neo_map = self._fetch_neoforge_versions()
             def _mc_key(v):
@@ -19318,9 +19321,7 @@ class JarBucketManager:
                     return (0,)
             if neo_map:
                 versions = sorted(neo_map.keys(), key=_mc_key, reverse=True)
-                if 'versions' not in self.cache:
-                    self.cache['versions'] = {}
-                self.cache['versions'].setdefault('neoforge', {})['neoforge_map'] = neo_map
+                loader_map = {'neoforge_map': neo_map}
         elif server_type == 'spigot':
             versions = self._fetch_spigot_versions()
         elif server_type == 'bedrock':
@@ -19328,13 +19329,12 @@ class JarBucketManager:
         
         # Update cache
         if versions:
-            if 'versions' not in self.cache:
-                self.cache['versions'] = {}
-            # update(), so that the forge/neoforge build map stored above stays.
-            self.cache['versions'].setdefault(server_type, {}).update(
-                lastUpdated=datetime.now().isoformat(), data=versions)
-            self.cache['lastUpdated'] = datetime.now().isoformat()
-            self._save_cache()
+            now = datetime.now().isoformat()
+            with self._cache_lock:
+                self.cache.setdefault('versions', {})[server_type] = {
+                    **loader_map, 'lastUpdated': now, 'data': versions}
+                self.cache['lastUpdated'] = now
+                self._save_cache()
         
         return versions
     
