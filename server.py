@@ -12,6 +12,7 @@ import gzip
 import json
 import shutil
 import signal
+import stat
 import atexit
 import zipfile
 import subprocess
@@ -1343,11 +1344,12 @@ class StatsManager:
 
 # ==================== Backup Helpers ====================
 
-def verify_backup_file(backup_path):
+def verify_backup_file(backup_path, final_name=None):
     """Verify a ZIP backup's integrity and compute its SHA-256 checksum.
 
     Returns (ok: bool, checksum: str|None, error: str|None).
-    Also writes a .sha256 sidecar file next to the backup.
+    Also writes a .sha256 sidecar file next to the backup. final_name is the
+    name the archive will be renamed to, for one still being written.
     """
     backup_path = Path(backup_path)
     try:
@@ -1362,8 +1364,8 @@ def verify_backup_file(backup_path):
                 sha256.update(chunk)
         checksum = sha256.hexdigest()
 
-        sidecar = backup_path.with_suffix('.sha256')
-        sidecar.write_text(f"{checksum}  {backup_path.name}\n")
+        final_path = backup_path.with_name(final_name) if final_name else backup_path
+        final_path.with_suffix('.sha256').write_text(f"{checksum}  {final_path.name}\n")
 
         return True, checksum, None
     except zipfile.BadZipFile as e:
@@ -1447,6 +1449,157 @@ def upload_backup_to_external(backup_path, server_id, backup_name):
     return False, f"Unknown external storage type: {storage_type}"
 
 
+# Scratch directory _job_restore unpacks into, inside the server's own directory
+# so the swap is a rename. Never part of a backup.
+RESTORE_STAGING_PREFIX = '.mserver-restore-'
+
+
+def _iter_backup_files(server_path):
+    """Yield every regular file under server_path that belongs in a backup."""
+    for root, dirs, files in os.walk(server_path):
+        dirs[:] = [d for d in dirs if not d.startswith(RESTORE_STAGING_PREFIX)]
+        for name in files:
+            path = Path(root) / name
+            if path == Path(server_path) / 'backup_manifest.json':
+                continue  # left by an earlier restore; the archive gets its own
+            try:
+                # Regular files only: opening a FIFO would block forever.
+                if stat.S_ISREG(path.stat().st_mode):
+                    yield path
+            except OSError:
+                continue  # deleted since os.walk listed it, or a dangling symlink
+
+
+def write_server_backup(server_path, backup_path, compression_level=6, on_file=None):
+    """
+    Archive a whole server directory into backup_path. The one writer behind
+    manual, scheduled and pre-version-change backups.
+
+    Args:
+        server_path: Directory to archive.
+        backup_path: Final .zip path.
+        compression_level: Deflate level, clamped to 0-9.
+        on_file: Optional callback(index, total) run before each file; it may
+            raise (e.g. JobCancelled) to abandon the backup.
+
+    Returns:
+        (size, checksum) of the finished, verified archive. Raises if the
+        archive cannot be written or does not read back cleanly.
+
+    Side effects:
+        Writes to '<name>.partial' and renames it into place only once it has
+        verified, so a failed, cancelled or interrupted backup never appears in
+        the backup list as if it were usable. Files that vanish while the
+        archive is being written (a live server rotating logs) are skipped.
+    """
+    server_path, backup_path = Path(server_path), Path(backup_path)
+    level = max(0, min(9, int(compression_level)))
+    partial = backup_path.with_name(backup_path.name + '.partial')
+    try:
+        files = list(_iter_backup_files(server_path))
+        written = 0
+        # strict_timestamps=False: a file dated before 1980 would otherwise
+        # abort the whole backup.
+        with zipfile.ZipFile(partial, 'w', zipfile.ZIP_DEFLATED, compresslevel=level,
+                             strict_timestamps=False) as zipf:
+            for i, path in enumerate(files):
+                if on_file:
+                    on_file(i, len(files))
+                try:
+                    zipf.write(path, path.relative_to(server_path))
+                    written += 1
+                except FileNotFoundError:
+                    continue
+            zipf.writestr('backup_manifest.json', json.dumps({
+                'type': 'full',
+                'created': datetime.now().strftime('%Y-%m-%dT%H-%M-%S'),
+                'file_count': written,
+            }, indent=2))
+        size = partial.stat().st_size
+        ok, checksum, error = verify_backup_file(partial, final_name=backup_path.name)
+        if not ok:
+            raise Exception(f'The backup did not verify: {error}')
+        os.replace(partial, backup_path)
+        return size, checksum
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        if not backup_path.exists():
+            backup_path.with_suffix('.sha256').unlink(missing_ok=True)
+        raise
+
+
+# ==================== Cron Expressions ====================
+
+_CRON_DAY_NAMES = ('sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat')
+
+
+def _cron_weekday_field(field):
+    """
+    Translate a cron day-of-week field into one APScheduler reads the same way.
+
+    Cron counts from Sunday (0, with 7 as a second Sunday); APScheduler counts
+    from Monday and rejects 7, so passing the field through unchanged ran every
+    numeric weekday a day late. The result names the days, which both agree on.
+    """
+    def number(token):
+        token = token.strip().lower()
+        if token in _CRON_DAY_NAMES:
+            return _CRON_DAY_NAMES.index(token)
+        if token.isdigit() and int(token) <= 7:
+            return int(token)
+        raise ValueError(f"'{token}' is not a day of the week (0-7 or sun-sat)")
+
+    days = set()
+    for part in field.split(','):
+        span, slash, step = part.partition('/')
+        if slash and not (step.isdigit() and int(step) > 0):
+            raise ValueError(f"'{part}' has an invalid step")
+        step = int(step) if slash else 1
+        if span == '*':
+            start, end = 0, 6
+        elif '-' in span:
+            low, high = span.split('-', 1)
+            start, end = number(low), number(high)
+            if end < start:
+                end += 7  # fri-mon wraps over the weekend
+        else:
+            start = number(span)
+            end = 6 if slash else start
+        days.update(d % 7 for d in range(start, end + 1, step))
+    if len(days) == 7:
+        return '*'
+    return ','.join(_CRON_DAY_NAMES[d] for d in sorted(days))
+
+
+def cron_trigger(expression):
+    """
+    Build a CronTrigger from a standard 5-field cron expression.
+
+    Raises ValueError with a message fit to show the user when the expression
+    is malformed. Every user-supplied expression goes through here, so all
+    three schedulers accept, reject and interpret the same things.
+    """
+    parts = str(expression or '').split()
+    if len(parts) != 5:
+        raise ValueError('A cron expression needs 5 fields: minute hour day month weekday')
+    try:
+        return CronTrigger(minute=parts[0], hour=parts[1], day=parts[2], month=parts[3],
+                           day_of_week=_cron_weekday_field(parts[4]))
+    except ValueError as e:
+        raise ValueError(f'Invalid cron expression: {e}')
+
+
+def _int_in_range(value, low, high, label):
+    """value as an int within [low, high], or ValueError naming the field."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = None
+    if number is None or isinstance(value, bool) or not low <= number <= high:
+        raise ValueError(f'{label} must be a number between {low} and {high}')
+    return number
+
+
 # ==================== Backup Scheduler ====================
 
 class BackupScheduler:
@@ -1484,45 +1637,47 @@ class BackupScheduler:
             'SELECT * FROM backup_schedules WHERE enabled=1'
         ).fetchall()
         for row in rows:
-            self._add_job(row['server_id'], self._row_to_schedule_dict(row))
+            # This runs while server.py is being imported: one unusable row must
+            # not stop the whole panel from booting.
+            try:
+                self._add_job(row['server_id'], self._row_to_schedule_dict(row))
+            except Exception as e:
+                print(f"[Scheduler] Ignoring invalid backup schedule for {row['server_id']}: {e}")
 
     # ── APScheduler job management ────────────────────────────────────────────
 
     def _add_job(self, server_id, schedule):
         """Add (or replace) the APScheduler cron job for a server's backup schedule."""
         job_id = f"backup_{server_id}"
+        trigger = self._build_trigger(schedule)
         try:
             self.scheduler.remove_job(job_id)
         except Exception:
             pass
-
-        schedule_type = schedule.get('type', 'daily')
-        hour   = schedule.get('hour', 3)
-        minute = schedule.get('minute', 0)
-
-        if schedule_type == 'hourly':
-            trigger = CronTrigger(minute=minute)
-        elif schedule_type == 'daily':
-            trigger = CronTrigger(hour=hour, minute=minute)
-        elif schedule_type == 'weekly':
-            trigger = CronTrigger(day_of_week=schedule.get('dayOfWeek', 0),
-                                  hour=hour, minute=minute)
-        elif schedule_type == 'custom':
-            parts = schedule.get('cron', '0 3 * * *').split()
-            if len(parts) == 5:
-                trigger = CronTrigger(minute=parts[0], hour=parts[1],
-                                      day=parts[2], month=parts[3],
-                                      day_of_week=parts[4])
-            else:
-                trigger = CronTrigger(hour=3, minute=0)
-        else:
-            trigger = CronTrigger(hour=hour, minute=minute)
 
         self.scheduler.add_job(
             self._execute_backup, trigger,
             args=[server_id], id=job_id,
             replace_existing=True, max_instances=1
         )
+
+    @staticmethod
+    def _build_trigger(schedule):
+        """The CronTrigger for a schedule dict; ValueError if it is not valid."""
+        schedule_type = schedule.get('type', 'daily')
+        if schedule_type == 'custom':
+            return cron_trigger(schedule.get('cron'))
+        if schedule_type not in ('hourly', 'daily', 'weekly'):
+            raise ValueError('Schedule type must be hourly, daily, weekly or custom')
+        minute = _int_in_range(schedule.get('minute', 0), 0, 59, 'Minute')
+        if schedule_type == 'hourly':
+            return CronTrigger(minute=minute)
+        hour = _int_in_range(schedule.get('hour', 3), 0, 23, 'Hour')
+        if schedule_type == 'daily':
+            return CronTrigger(hour=hour, minute=minute)
+        # 0 = Monday, matching both the UI's day list and APScheduler.
+        day = _int_in_range(schedule.get('dayOfWeek', 0), 0, 6, 'Day of week')
+        return CronTrigger(day_of_week=day, hour=hour, minute=minute)
 
     # ── Backup execution ──────────────────────────────────────────────────────
 
@@ -1542,23 +1697,32 @@ class BackupScheduler:
         Side effects (in order):
             - Fires the 'backup_start' in-game message event.
             - If the server is running and the schedule's stopServer is set
-              (the default), warns players over three 10s intervals, stops
-              the server, waits up to 60s and kills it if it has not exited.
-              With stopServer=False the server keeps running and the archive
-              may be inconsistent.
-            - Writes backups/<server_id>/scheduled-backup-<ts>.zip: the whole
-              server directory at the schedule's compressionLevel (0-9,
-              default 6) plus a backup_manifest.json member.
-            - Verifies the archive (checksum), then attempts the configured
-              external upload; both only warn on failure.
+              (the default), warns players over three 10s intervals, then
+              stops the server and waits for it to exit. With
+              stopServer=False the server keeps running and the archive may
+              be inconsistent.
+            - Holds the server's job lock throughout, so it never overlaps a
+              manual backup, restore or delete of the same server.
+            - Writes backups/<server_id>/scheduled-backup-<ts>.zip via
+              write_server_backup(). An archive that does not verify is a
+              failed backup: it is discarded and nothing is pruned.
+            - Attempts the configured external upload; only warns on failure.
             - Logs a backup_events row, and prunes old backups when the app
               setting autoDeleteExpiredBackups is on.
-            - Restarts the server if it stopped it and restartAfter is set.
+            - Restarts the server if it stopped it and restartAfter is set —
+              whether or not the backup succeeded.
             - Emits 'backup_completed' (or 'backup_failed') to the
               server_<id> Socket.IO room and dispatches the
               'backup_complete' / 'backup_failure' notification off-thread.
         """
         print(f"[Scheduler] Starting scheduled backup for server: {server_id}")
+        with job_manager.server_lock(server_id):
+            self._run_scheduled_backup(server_id)
+
+    def _run_scheduled_backup(self, server_id):
+        """Body of _execute_backup(), run while holding the server's job lock."""
+        schedule = self.get_schedule(server_id) or {}
+        was_running = False
         try:
             server_config = server_manager.get_server_config(server_id)
             if not server_config:
@@ -1575,62 +1739,38 @@ class BackupScheduler:
                 print(f"[Scheduler] Server path not found for {server_id}")
                 return
 
-            schedule = self.get_schedule(server_id) or {}
-            was_running = False
             instance = server_manager.servers.get(server_id)
-
-            if instance and instance.is_running():
-                if schedule.get('stopServer', True):
-                    print(f"[Scheduler] Stopping server {server_id} for backup")
-                    was_running = True
-                    server_manager.send_command(server_id, "say [Backup] Server will restart in 30 seconds for scheduled backup!")
-                    time.sleep(10)
-                    server_manager.send_command(server_id, "say [Backup] Server restarting in 20 seconds...")
-                    time.sleep(10)
-                    server_manager.send_command(server_id, "say [Backup] Server restarting in 10 seconds...")
-                    time.sleep(10)
-                    server_manager.stop_server(server_id)
-                    for _ in range(60):
-                        if server_id not in server_manager.servers or not server_manager.servers[server_id].is_running():
-                            break
-                        time.sleep(1)
-                    if server_id in server_manager.servers and server_manager.servers[server_id].is_running():
-                        server_manager.kill_server(server_id)
-                        time.sleep(2)
-                else:
-                    print(f"[Scheduler] Server {server_id} is running, backup may be inconsistent (stopServer=False)")
+            running = instance is not None and instance.is_running()
+            if running and schedule.get('stopServer', True):
+                print(f"[Scheduler] Stopping server {server_id} for backup")
+                server_manager.send_command(server_id, "say [Backup] Server will restart in 30 seconds for scheduled backup!")
+                time.sleep(10)
+                server_manager.send_command(server_id, "say [Backup] Server restarting in 20 seconds...")
+                time.sleep(10)
+                server_manager.send_command(server_id, "say [Backup] Server restarting in 10 seconds...")
+                time.sleep(10)
+                was_running = True
+                running = False
+            elif running:
+                print(f"[Scheduler] Server {server_id} is running, backup may be inconsistent (stopServer=False)")
 
             backup_dir = BACKUPS_DIR / server_id
             backup_dir.mkdir(parents=True, exist_ok=True)
 
             timestamp         = datetime.now().strftime('%Y-%m-%dT%H-%M-%S')
-            compression_level = max(0, min(9, int(schedule.get('compressionLevel', 6))))
+            compression_level = schedule.get('compressionLevel', 6)
             backup_name       = f'scheduled-backup-{timestamp}.zip'
             backup_path       = backup_dir / backup_name
 
             print(f"[Scheduler] Creating full backup: {backup_name}")
-            included_files = []
-            with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED,
-                                 compresslevel=compression_level) as zipf:
-                for root, dirs, files in os.walk(server_path):
-                    for file in files:
-                        file_path = Path(root) / file
-                        arcname   = file_path.relative_to(server_path)
-                        zipf.write(file_path, arcname)
-                        included_files.append(str(arcname))
-                manifest = {
-                    'type': 'full',
-                    'created': timestamp,
-                    'file_count': len(included_files)
-                }
-                zipf.writestr('backup_manifest.json', json.dumps(manifest, indent=2))
-
-            size = backup_path.stat().st_size
+            if running:
+                size, checksum = write_server_backup(server_path, backup_path, compression_level)
+            else:
+                with server_manager.maintenance(server_id, 'a scheduled backup'):
+                    if was_running:
+                        server_manager.stop_and_wait(server_id)
+                    size, checksum = write_server_backup(server_path, backup_path, compression_level)
             print(f"[Scheduler] Backup created: {backup_name} ({size} bytes)")
-
-            ok, checksum, verify_err = verify_backup_file(backup_path)
-            if not ok:
-                print(f"[Scheduler] Backup verification warning: {verify_err}")
 
             ext_ok, ext_msg = upload_backup_to_external(backup_path, server_id, backup_name)
             if not ext_ok:
@@ -1647,16 +1787,12 @@ class BackupScheduler:
             if settings_manager.get_app_settings().get('autoDeleteExpiredBackups', False):
                 self._cleanup_old_backups(server_id)
 
-            if was_running and schedule.get('restartAfter', True):
-                print(f"[Scheduler] Restarting server {server_id}")
-                server_manager.start_server(server_id)
-
             socketio.emit('backup_completed', {
                 'serverId': server_id,
                 'backup':   backup_name,
                 'size':     size,
                 'scheduled': True,
-                'verified':  ok,
+                'verified':  True,
                 'checksum':  checksum,
             }, to=f'server_{server_id}', namespace='/')
 
@@ -1693,6 +1829,12 @@ class BackupScheduler:
                 args=('backup_failure', {'serverId': server_id, 'serverName': _fail_name, 'error': str(e)}),
                 daemon=True
             ).start()
+        finally:
+            if was_running and schedule.get('restartAfter', True):
+                print(f"[Scheduler] Restarting server {server_id}")
+                started, message = server_manager.start_server(server_id)
+                if not started:
+                    print(f"[Scheduler] Could not restart {server_id}: {message}")
 
     # ── Backup event log ──────────────────────────────────────────────────────
 
@@ -1783,7 +1925,17 @@ class BackupScheduler:
     # ── Schedule CRUD ─────────────────────────────────────────────────────────
 
     def set_schedule(self, server_id, schedule_config):
-        """Upsert a backup schedule for a server."""
+        """Upsert a backup schedule for a server. Raises ValueError, with
+        nothing saved, if the schedule is not one that can be run."""
+        self._build_trigger(schedule_config)
+        level = _int_in_range(schedule_config.get('compressionLevel', 6), 0, 9, 'Compression level')
+        # Hour, minute and weekday are only validated above for the types that
+        # use them; store in-range values for the rest.
+        def _stored(key, default, high):
+            try:
+                return max(0, min(high, int(schedule_config.get(key, default))))
+            except (TypeError, ValueError):
+                return default
         conn = get_db()
         conn.execute(
             '''INSERT OR REPLACE INTO backup_schedules
@@ -1793,11 +1945,11 @@ class BackupScheduler:
             (server_id,
              1 if schedule_config.get('enabled', True) else 0,
              schedule_config.get('type', 'daily'),
-             int(schedule_config.get('hour', 3)),
-             int(schedule_config.get('minute', 0)),
-             int(schedule_config.get('dayOfWeek', 0)),
-             schedule_config.get('cron', ''),
-             int(schedule_config.get('compressionLevel', 6)),
+             _stored('hour', 3, 23),
+             _stored('minute', 0, 59),
+             _stored('dayOfWeek', 0, 6),
+             str(schedule_config.get('cron') or ''),
+             level,
              1 if schedule_config.get('stopServer', True) else 0,
              1 if schedule_config.get('restartAfter', True) else 0)
         )
@@ -1896,17 +2048,11 @@ class TaskScheduler:
         except Exception:
             pass
         try:
-            parts = cron_expr.split()
-            if len(parts) == 5:
-                trigger = CronTrigger(
-                    minute=parts[0], hour=parts[1],
-                    day=parts[2], month=parts[3], day_of_week=parts[4]
-                )
-                self.scheduler.add_job(
-                    self._execute_task, trigger=trigger,
-                    id=job_id, args=[server_id, task_id]
-                )
-                print(f"[TaskScheduler] Added job {job_id}: {cron_expr}")
+            self.scheduler.add_job(
+                self._execute_task, trigger=cron_trigger(cron_expr),
+                id=job_id, args=[server_id, task_id]
+            )
+            print(f"[TaskScheduler] Added job {job_id}: {cron_expr}")
         except Exception as e:
             print(f"[TaskScheduler] Failed to add job {job_id}: {e}")
 
@@ -1987,8 +2133,11 @@ class TaskScheduler:
         """
         try:
             if not self._is_server_running(server_id):
-                self.server_manager.start_server(server_id)
-                print(f"[TaskScheduler] Started server {server_id}")
+                started, message = self.server_manager.start_server(server_id)
+                if started:
+                    print(f"[TaskScheduler] Started server {server_id}")
+                else:
+                    print(f"[TaskScheduler] Failed to start server {server_id}: {message}")
             else:
                 print(f"[TaskScheduler] Server {server_id} is already running")
         except Exception as e:
@@ -2027,22 +2176,20 @@ class TaskScheduler:
             None; exceptions are caught and printed.
 
         Side effects:
-            Stops the server, waits up to 60s for the process to exit plus a 3s
-            settle, then starts it again. If it has still not exited after that
-            wait the start is attempted anyway — which can fail on the port still
-            being held. A server that was already stopped is simply started.
+            Stops the server, waits for the process to exit plus a 3s settle,
+            then starts it again. A server that was already stopped is simply
+            started.
         """
         try:
             if self._is_server_running(server_id):
                 print(f"[TaskScheduler] Rebooting server {server_id}...")
-                self.server_manager.stop_server(server_id)
-                waited = 0
-                while self._is_server_running(server_id) and waited < 60:
-                    time.sleep(1)
-                    waited += 1
+                self.server_manager.stop_and_wait(server_id)
                 time.sleep(3)
-            self.server_manager.start_server(server_id)
-            print(f"[TaskScheduler] Server {server_id} rebooted successfully")
+            started, message = self.server_manager.start_server(server_id)
+            if started:
+                print(f"[TaskScheduler] Server {server_id} rebooted successfully")
+            else:
+                print(f"[TaskScheduler] Failed to restart server {server_id}: {message}")
         except Exception as e:
             print(f"[TaskScheduler] Failed to reboot server {server_id}: {e}")
 
@@ -2263,16 +2410,10 @@ class MessageScheduler:
         if not cron_expr:
             return
         try:
-            parts = cron_expr.split()
-            if len(parts) == 5:
-                trigger = CronTrigger(
-                    minute=parts[0], hour=parts[1],
-                    day=parts[2], month=parts[3], day_of_week=parts[4]
-                )
-                self.scheduler.add_job(
-                    self._execute_message, trigger=trigger,
-                    id=job_id, args=[server_id, msg_id]
-                )
+            self.scheduler.add_job(
+                self._execute_message, trigger=cron_trigger(cron_expr),
+                id=job_id, args=[server_id, msg_id]
+            )
         except Exception as e:
             print(f"[MessageScheduler] Failed to add cron job {job_id}: {e}")
 
@@ -12882,6 +13023,11 @@ def create_scheduled_message(server_id):
         return api_error('Cron expression is required for scheduled messages', 400)
     if trigger != 'cron' and trigger not in MessageScheduler.EVENT_TRIGGERS:
         return api_error(f'Unknown event trigger: {trigger}', 400)
+    if trigger == 'cron':
+        try:
+            cron_trigger(data['cronExpr'])
+        except ValueError as e:
+            return api_error(str(e), 400)
     msg = message_scheduler.create_message(server_id, data)
     return api_success({'message': msg}, 201)
 
@@ -12889,7 +13035,18 @@ def create_scheduled_message(server_id):
 @server_access_required
 def update_scheduled_message(server_id, msg_id):
     """Update an existing scheduled/event message."""
-    data = request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return api_error('Expected a JSON object', 400)
+    if 'message' in data and not str(data['message'] or '').strip():
+        return api_error('Message text is required', 400)
+    if 'trigger' in data and data['trigger'] not in ('cron', *MessageScheduler.EVENT_TRIGGERS):
+        return api_error(f'Unknown event trigger: {data["trigger"]}', 400)
+    if data.get('trigger', 'cron') == 'cron' and 'cronExpr' in data:
+        try:
+            cron_trigger(data['cronExpr'])
+        except ValueError as e:
+            return api_error(str(e), 400)
     msg = message_scheduler.update_message(server_id, msg_id, data)
     if msg is None:
         return api_error('Message not found', 404)
@@ -16037,18 +16194,21 @@ def set_backup_schedule(server_id):
     if not server_config:
         return api_error('Server not found', 404)
 
-    schedule = backup_scheduler.set_schedule(server_id, {
-        'enabled': data.get('enabled', True),
-        'type': data.get('type', 'daily'),
-        'hour': data.get('hour', 3),
-        'minute': data.get('minute', 0),
-        'dayOfWeek': data.get('dayOfWeek', 0),
-        'cron': data.get('cron', ''),
-        'stopServer': data.get('stopServer', True),
-        'restartAfter': data.get('restartAfter', True),
-        'compressionLevel': data.get('compressionLevel', 6),
-    })
-    
+    try:
+        schedule = backup_scheduler.set_schedule(server_id, {
+            'enabled': data.get('enabled', True),
+            'type': data.get('type', 'daily'),
+            'hour': data.get('hour', 3),
+            'minute': data.get('minute', 0),
+            'dayOfWeek': data.get('dayOfWeek', 0),
+            'cron': data.get('cron', ''),
+            'stopServer': data.get('stopServer', True),
+            'restartAfter': data.get('restartAfter', True),
+            'compressionLevel': data.get('compressionLevel', 6),
+        })
+    except ValueError as e:
+        return api_error(str(e), 400)
+
     return jsonify({'success': True, 'schedule': schedule})
 
 @app.route('/api/servers/<server_id>/backups/schedule', methods=['DELETE'])
@@ -16600,6 +16760,45 @@ def prepare_template(template_id):
 
 # ==================== Task Scheduler API ====================
 
+TASK_ACTIONS = ('START', 'STOP', 'REBOOT', 'COMMAND')
+
+
+def _validate_task(data, existing=None):
+    """
+    Check a task create/update body and return only the fields it carries.
+
+    Args:
+        data: The request's JSON body.
+        existing: The stored task for a partial update, else None.
+
+    Returns:
+        A dict for TaskScheduler.create_task()/update_task(). Raises
+        ValueError with a message for the user when a field is not usable.
+    """
+    if not isinstance(data, dict):
+        raise ValueError('Expected a JSON object')
+    fields = ('name', 'action', 'interval', 'command', 'runs', 'enabled',
+              'deleteAfterExecution', 'deleteAfterRunsCount')
+    task = {k: data[k] for k in fields if data.get(k) is not None}
+    merged = {**(existing or {}), **task}
+
+    if not str(merged.get('name') or '').strip():
+        raise ValueError('Task name is required')
+    if merged.get('action') not in TASK_ACTIONS:
+        raise ValueError('Task action must be one of: ' + ', '.join(TASK_ACTIONS))
+    if merged['action'] == 'COMMAND':
+        command = merged.get('command')
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError('Command is required for COMMAND action')
+        if '\n' in command or '\r' in command:
+            raise ValueError('A console command must be a single line')
+    if 'interval' in task or existing is None:
+        cron_trigger(task.setdefault('interval', '0 3 * * *'))
+    if 'runs' in task:
+        task['runs'] = _int_in_range(task['runs'], 0, 1_000_000, 'Run limit')
+    return task
+
+
 @app.route('/api/servers/<server_id>/tasks', methods=['GET'])
 @server_access_required
 def get_server_tasks(server_id):
@@ -16618,26 +16817,10 @@ def create_server_task(server_id):
     if not server_config:
         return api_error('Server not found', 404)
 
-    # Validate required fields
-    if not data.get('name'):
-        return api_error('Task name is required', 400)
-
-    if not data.get('action'):
-        return api_error('Task action is required', 400)
-
-    if data.get('action') == 'COMMAND' and not data.get('command'):
-        return api_error('Command is required for COMMAND action', 400)
-
-    task = task_scheduler.create_task(server_id, {
-        'name': data.get('name'),
-        'action': data.get('action', 'START'),
-        'interval': data.get('interval', '0 3 * * *'),
-        'command': data.get('command', ''),
-        'runs': data.get('runs', 0),
-        'enabled': data.get('enabled', True),
-        'deleteAfterExecution': data.get('deleteAfterExecution', False),
-        'deleteAfterRunsCount': data.get('deleteAfterRunsCount', False)
-    })
+    try:
+        task = task_scheduler.create_task(server_id, _validate_task(data))
+    except ValueError as e:
+        return api_error(str(e), 400)
 
     return api_success({'task': task})
 
@@ -16655,17 +16838,14 @@ def get_server_task(server_id, task_id):
 def update_server_task(server_id, task_id):
     """Update an existing task"""
     data = request.get_json()
+    existing = task_scheduler.get_task(server_id, task_id)
+    if not existing:
+        return api_error('Task not found', 404)
 
-    task = task_scheduler.update_task(server_id, task_id, {
-        'name': data.get('name'),
-        'action': data.get('action'),
-        'interval': data.get('interval'),
-        'command': data.get('command', ''),
-        'runs': data.get('runs'),
-        'enabled': data.get('enabled'),
-        'deleteAfterExecution': data.get('deleteAfterExecution'),
-        'deleteAfterRunsCount': data.get('deleteAfterRunsCount')
-    })
+    try:
+        task = task_scheduler.update_task(server_id, task_id, _validate_task(data, existing))
+    except ValueError as e:
+        return api_error(str(e), 400)
 
     if task:
         return api_success({'task': task})
