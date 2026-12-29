@@ -37,6 +37,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
+from contextlib import contextmanager
 from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -376,6 +377,8 @@ CRASH_WINDOW_SECONDS = _env_int('CRASH_WINDOW_SECONDS', 3600)
 # never treated as hung: a large modpack can take longer than this to boot, and
 # killing it mid-start only guarantees it never finishes (issue #117).
 HANG_RESTART_SECONDS = _env_int('HANG_RESTART_SECONDS', 300)
+# How long a server gets to save and exit after `stop` before it is killed.
+STOP_TIMEOUT_SECONDS = max(5, _env_int('STOP_TIMEOUT_SECONDS', 60))
 
 # --- Rollback points (issue #40) ---
 # How long a server must stay up after a risky change before the rollback point
@@ -4415,12 +4418,14 @@ class PendingActionManager:
             return None
 
         label = POLICY_ACTION_LABELS.get(action['actionType'], action['actionType'])
+        # Before the notification below: it carries the same ref, so dismissing
+        # afterwards took the requester's answer away with the admins' request.
+        notification_manager.dismiss_by_ref('pending_action', action_id)
         notification_manager.create(
             action['userId'], 'action_approved',
             f'{label} approved',
             f'Your request for {label} has been approved.',
             ref_type='pending_action', ref_id=action_id)
-        notification_manager.dismiss_by_ref('pending_action', action_id)
         return action
 
     def reject(self, action_id, admin_id, note=None):
@@ -4466,11 +4471,11 @@ class PendingActionManager:
         msg = f'Your request for {label} has been rejected.'
         if note:
             msg += f' Reason: {note}'
+        notification_manager.dismiss_by_ref('pending_action', action_id)  # see approve()
         notification_manager.create(
             action['userId'], 'action_rejected',
             f'{label} rejected', msg,
             ref_type='pending_action', ref_id=action_id)
-        notification_manager.dismiss_by_ref('pending_action', action_id)
         return action
 
     @staticmethod
@@ -5323,6 +5328,50 @@ class ServerManager:
         # Ids of duplicated servers whose files are still being copied in by a
         # duplicate_server job; start_server() refuses them until it finishes.
         self.copying = set()
+        # server_id -> what is being done to its files right now (a backup, a
+        # restore, ...). start_server() refuses these; see maintenance().
+        self._maintenance = {}
+        # Crashed servers waiting out the auto-restart delay. Stopping one
+        # removes it, which cancels the restart.
+        self.pending_restarts = set()
+        # Set once the panel is shutting down, so nothing starts behind it.
+        self.shutting_down = False
+
+    @contextmanager
+    def maintenance(self, server_id, reason):
+        """
+        Keep a server from being started while its files are worked on.
+
+        reason completes "…while <reason> is in progress" for the user. Callers
+        restart the server, if they stopped it, after leaving the block. Holds
+        for one caller at a time: the server's job lock is what serialises them.
+        """
+        with self.lock:
+            self._maintenance[server_id] = reason
+        try:
+            yield
+        finally:
+            with self.lock:
+                self._maintenance.pop(server_id, None)
+
+    def stop_and_wait(self, server_id, timeout=None):
+        """
+        Stop a running server and block until its process has exited.
+
+        stop_server() only sends `stop` and returns; anything about to read,
+        replace or delete the server's files needs the process gone first.
+        Kills it if it outlives the timeout (default: a little longer than
+        STOP_TIMEOUT_SECONDS, after which stop() kills it itself).
+        """
+        instance = self.servers.get(server_id)
+        if not instance or not instance.is_running():
+            return
+        self.stop_server(server_id)
+        deadline = time.time() + (timeout or STOP_TIMEOUT_SECONDS + 5)
+        while instance.is_running() and time.time() < deadline:
+            time.sleep(0.5)
+        if instance.is_running():
+            instance.kill()
 
     # ── Internal row → dict helper ────────────────────────────────────────────
 
@@ -5441,7 +5490,11 @@ class ServerManager:
         return result.rowcount > 0
 
     def reject_server(self, server_id):
-        """Reject (delete) a pending server."""
+        """Reject (delete) a pending server. False if there is no such server
+        or it has already been approved — those go through the delete route."""
+        config = self.get_server_config(server_id)
+        if not config or config['approved']:
+            return False
         return self.delete_server(server_id)
 
     def create_server(self, name, server_path='', executable='server.jar',
@@ -5548,34 +5601,53 @@ class ServerManager:
         return True
 
     def delete_server(self, server_id, delete_files=False):
-        """Delete a server configuration (and optionally its files)."""
-        if server_id in self.servers:
-            self.stop_server(server_id)
+        """
+        Delete a server configuration (and optionally its files).
 
-        row = get_db().execute(
-            'SELECT server_path FROM servers WHERE id=?', (server_id,)
-        ).fetchone()
-        if row is None:
+        Returns False for an unknown server. Raises if deleteFiles was asked
+        for and the directory could not be removed; the row is kept then, so
+        the server stays visible and the delete can be retried.
+
+        Side effects:
+            Stops the server and waits for it to exit first — a server still
+            saving would recreate files behind the delete. Also drops its
+            in-memory schedules; the rows behind them go with the server's.
+        """
+        config = self.get_server_config(server_id)
+        if config is None:
             return False
 
-        server_path = Path(row['server_path'])
-        if delete_files:
-            if server_path.exists():
+        self.pending_restarts.discard(server_id)
+        with self.maintenance(server_id, 'its deletion'):
+            self.stop_and_wait(server_id)
+            self.servers.pop(server_id, None)
+
+            server_path = Path(config['serverPath'])
+            if delete_files:
+                if server_path.exists():
+                    try:
+                        shutil.rmtree(server_path)
+                    except OSError as e:
+                        raise Exception(f'Could not delete the server files: {e}')
+            else:
                 try:
-                    shutil.rmtree(server_path)
-                except Exception as e:
-                    print(f"Error deleting server files: {e}")
-        else:
-            managed_conf = server_path / 'managed.conf'
-            if managed_conf.exists():
-                try:
-                    managed_conf.unlink()
-                except Exception as e:
+                    (server_path / 'managed.conf').unlink(missing_ok=True)
+                except OSError as e:
                     print(f"Error removing managed.conf: {e}")
 
-        conn = get_db()
-        conn.execute('DELETE FROM servers WHERE id=?', (server_id,))
-        conn.commit()
+            conn = get_db()
+            conn.execute('DELETE FROM servers WHERE id=?', (server_id,))
+            conn.commit()
+
+        for scheduler, prefix in ((backup_scheduler.scheduler, f'backup_{server_id}'),
+                                  (task_scheduler.scheduler, f'task_{server_id}_'),
+                                  (message_scheduler.scheduler, f'msg_{server_id}_')):
+            for job in scheduler.get_jobs():
+                if job.id.startswith(prefix):
+                    try:
+                        scheduler.remove_job(job.id)
+                    except Exception:
+                        pass  # finished in the meantime
         return True
     
     # Required fields for managed.conf
@@ -6006,6 +6078,10 @@ class ServerManager:
             # scheduled tasks, auto-start), rather than per route (issue #100).
             if not server_config.get('approved', True):
                 return False, "This server is waiting for admin approval and cannot be started yet."
+            if self.shutting_down:
+                return False, "The panel is shutting down."
+            if server_id in self._maintenance:
+                return False, f"This server cannot be started while {self._maintenance[server_id]} is in progress."
             if server_id in self.copying:
                 return False, "This server's files are still being copied from the original. Try again when the duplicate task finishes."
             
@@ -6043,6 +6119,7 @@ class ServerManager:
                     restart_attempts=server_config.get('restartAttempts', 3))
                 instance.start()
                 self.servers[server_id] = instance
+                self.pending_restarts.discard(server_id)
                 
                 # Update LastStarted in managed.conf
                 managed_conf_path = server_path / 'managed.conf'
@@ -6060,8 +6137,14 @@ class ServerManager:
                 return False, str(e)
     
     def stop_server(self, server_id):
-        """Stop a Minecraft server gracefully"""
+        """Stop a Minecraft server gracefully. For a crashed server waiting to
+        be restarted automatically, this cancels the restart instead."""
         with self.lock:
+            if server_id in self.pending_restarts:
+                self.pending_restarts.discard(server_id)
+                instance = self.servers.get(server_id)
+                if not instance or not instance.is_running():
+                    return True, "Automatic restart cancelled"
             if server_id not in self.servers:
                 return False, "Server is not running"
             
@@ -6078,23 +6161,18 @@ class ServerManager:
         pause 5s so the stopped state is visible, then start it again. Runs in a
         background thread so the request returns immediately. Returns (True, message)."""
         def _worker():
-            cur = self.servers.get(server_id)
-            if cur and cur.is_running():
-                self.stop_server(server_id)
-                # stop_server force-kills after 30s; wait up to ~35s for exit.
-                for _ in range(70):
-                    inst = self.servers.get(server_id)
-                    if not inst or not inst.is_running():
-                        break
-                    time.sleep(0.5)
+            self.stop_and_wait(server_id)
             time.sleep(5)
-            self.start_server(server_id)
+            started, message = self.start_server(server_id)
+            if not started:
+                print(f"[Restart] Could not start {server_id}: {message}")
         threading.Thread(target=_worker, daemon=True).start()
         return True, "Server restarting"
 
     def kill_server(self, server_id):
         """Forcefully kill a Minecraft server process"""
         with self.lock:
+            self.pending_restarts.discard(server_id)
             if server_id not in self.servers:
                 return False, "Server is not running"
             
@@ -6365,6 +6443,11 @@ class ServerInstance:
             # Bedrock server: run the server.sh wrapper script
             executable_path = self.server_path / self.executable
             upgrade_bedrock_launcher(executable_path)
+            # The launcher execs this binary, and neither an upload nor an
+            # archive made elsewhere is sure to have kept its execute bit.
+            binary = self.server_path / 'bedrock_server'
+            if binary.is_file() and not os.access(binary, os.X_OK):
+                binary.chmod(binary.stat().st_mode | 0o755)
             args = ['bash', str(executable_path)]
         else:
             # Java server: run java -jar. A configured memory cap is folded into
@@ -6438,6 +6521,10 @@ class ServerInstance:
                 if ready:
                     # Data is available, read it
                     chunk = os.read(fd, 4096)
+                    if not chunk:
+                        # stdout closed while the process lives on; select()
+                        # would report it ready forever.
+                        self.process.wait()
                     if chunk:
                         buffer += chunk
                         
@@ -6470,15 +6557,11 @@ class ServerInstance:
                             last_partial_send = current_time
             
             # Read any remaining output after process exits
-            remaining = self.process.stdout.read()
-            if remaining:
-                try:
-                    line = remaining.decode('utf-8', errors='replace')
-                except:
-                    line = remaining.decode('latin-1', errors='replace')
-                if line:
-                    self._broadcast({'type': 'output', 'data': line, 'serverId': self.server_id})
-                    self._add_to_buffer(line)
+            remaining = buffer + (self.process.stdout.read() or b'')
+            for line_bytes in remaining.splitlines(keepends=True):
+                line = line_bytes.decode('utf-8', errors='replace')
+                self._broadcast({'type': 'output', 'data': line, 'serverId': self.server_id})
+                self._add_to_buffer(line)
         except Exception as e:
             self._broadcast({'type': 'error', 'data': f'Stream error: {str(e)}\n', 'serverId': self.server_id})
     
@@ -6752,6 +6835,7 @@ class ServerInstance:
             'Server crashed — restarting',
             f'"{name}" {detail}. Restarting automatically (attempt {used} of '
             f'{self.restart_attempts}).')
+        server_manager.pending_restarts.add(self.server_id)
         threading.Thread(target=self._delayed_restart, args=(CRASH_RESTART_DELAY_SECONDS,),
                          daemon=True).start()
 
@@ -6760,10 +6844,15 @@ class ServerInstance:
 
         The delay lets the listening port and any world lock file clear before
         the next launch. Skips the restart if something else already started the
-        server in the meantime.
+        server in the meantime, or if a Stop or Kill cancelled it by taking the
+        server out of server_manager.pending_restarts.
         """
         time.sleep(delay)
         try:
+            if self.server_id not in server_manager.pending_restarts:
+                self._note('Automatic restart cancelled.')
+                return
+            server_manager.pending_restarts.discard(self.server_id)
             current = server_manager.servers.get(self.server_id)
             if current is not None and current is not self and current.is_running():
                 return
@@ -6818,6 +6907,7 @@ class ServerInstance:
             except Exception as e:
                 self._note(f'Failed to kill hung server: {e}')
                 return
+            server_manager.pending_restarts.add(self.server_id)
             self._delayed_restart(CRASH_RESTART_DELAY_SECONDS)
         threading.Thread(target=_worker, daemon=True).start()
         return True
@@ -7097,7 +7187,13 @@ class ServerInstance:
                     self._sample_resources()
                 except Exception as e:
                     app.logger.error(f'[Limits] Sampling failed for {self.server_id}: {e}')
-            
+
+            # Shutting down: the port closes long before the world is saved, so
+            # the readiness checks below would relabel it running/unresponsive.
+            if self.status == ServerStatus.STOPPING:
+                time.sleep(2)
+                continue
+
             # Bedrock servers: simplified status detection (process-based only)
             # Bedrock uses UDP for queries which is more complex, so we just check if process is running
             if self.is_bedrock:
@@ -7152,7 +7248,8 @@ class ServerInstance:
                 else:
                     if self._unresponsive_since is None and elapsed >= 30:
                         self._unresponsive_since = time.time()
-                    if (self.auto_restart and self._was_responsive and self._unresponsive_since
+                    if (self.auto_restart and not self._intentional_stop
+                            and self._was_responsive and self._unresponsive_since
                             and time.time() - self._unresponsive_since >= HANG_RESTART_SECONDS):
                         # Returns True only when it is about to kill and
                         # relaunch — then this instance is finished. With the
@@ -7211,8 +7308,9 @@ class ServerInstance:
             self.send_command('stop')
             
             def force_kill():
-                time.sleep(30)
+                time.sleep(STOP_TIMEOUT_SECONDS)
                 if self.is_running():
+                    self._note(f'Still running {STOP_TIMEOUT_SECONDS}s after stop — killing it.')
                     self.process.kill()
             
             threading.Thread(target=force_kill, daemon=True).start()
@@ -7882,6 +7980,7 @@ class JobManager:
         self.server_manager = server_manager
         self.executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='job')
         self.handlers = {}                 # type -> handler(job_id, params, progress_cb, cancel_evt)
+        self.abort_handlers = {}           # type -> on_abort(params), see register()
         self._guard = threading.Lock()      # protects the dicts below
         self._server_locks = {}             # server_id -> threading.Lock
         self._cancel_flags = {}             # job_id -> threading.Event
@@ -7890,14 +7989,21 @@ class JobManager:
         # init_db() already flips interrupted rows to 'failed' on boot.
 
     # ---- registration ----
-    def register(self, job_type, handler):
-        """Register a handler for a job type. handler(job_id, params, progress_cb, cancel_evt)."""
+    def register(self, job_type, handler, on_abort=None):
+        """Register a handler for a job type. handler(job_id, params, progress_cb, cancel_evt).
+
+        on_abort(params), if given, runs whenever a job of this type fails or is
+        cancelled — including one cancelled before its handler ever ran, which
+        no cleanup inside the handler can cover."""
         self.handlers[job_type] = handler
+        if on_abort:
+            self.abort_handlers[job_type] = on_abort
 
     # ---- helpers ----
-    def _server_lock(self, server_id):
+    def server_lock(self, server_id):
         """Return (creating on first use) the lock that serialises jobs for
-        one server. Jobs on different servers run concurrently."""
+        one server. Jobs on different servers run concurrently. Work outside
+        the queue that rewrites a server's files takes it too."""
         with self._guard:
             lock = self._server_locks.get(server_id)
             if lock is None:
@@ -7985,7 +8091,7 @@ class JobManager:
             params: Handler-specific dict, JSON-encoded into the row.
             created_by: User id; determines who sees the job and its events.
             server_id: When set, this job serialises against other jobs for
-                the same server (see _server_lock).
+                the same server (see server_lock).
 
         Returns:
             The new job id. The work has not started when this returns —
@@ -8101,6 +8207,14 @@ class JobManager:
              job_id)
         )
         conn.commit()
+        if status != 'completed':
+            job = self.get_job(job_id)
+            on_abort = self.abort_handlers.get(job['type']) if job else None
+            if on_abort:
+                try:
+                    on_abort(job.get('params') or {})
+                except Exception as e:
+                    print(f"[JobManager] Cleanup after {job['type']} {job_id} failed: {e}")
         event = {'completed': 'job_completed', 'failed': 'job_failed',
                  'cancelled': 'job_cancelled'}.get(status, 'job_completed')
         self._emit(event, self.get_job(job_id))
@@ -8145,7 +8259,7 @@ class JobManager:
             self._finish(job_id, 'failed', error=f"No handler for job type '{job['type']}'")
             return
         server_id = job.get('serverId')
-        lock = self._server_lock(server_id) if server_id else None
+        lock = self.server_lock(server_id) if server_id else None
         if lock:
             lock.acquire()
         try:
@@ -8211,14 +8325,14 @@ def _job_backup(job_id, params, progress, cancel):
         exception on failure; the runner records either as the job's status.
 
     Side effects:
-        Stops a running server first (a 'say' warning, then up to 60s for a
-        clean exit) and restarts it afterwards — including on the cancel and
+        Stops a running server first (a 'say' warning, then waits for it to
+        exit) and restarts it afterwards — including on the cancel and
         failure paths, so a failed backup never leaves the server down.
-        Writes backups/<server_id>/<name>.zip with a backup_manifest.json
-        member, verifies it, attempts the configured external upload
-        (warn-only), logs a backup_events row either way, and prunes old
-        backups when autoDeleteExpiredBackups is on. A cancelled run deletes
-        its partial archive.
+        Writes backups/<server_id>/<name>.zip via write_server_backup(),
+        attempts the configured external upload (warn-only), logs a
+        backup_events row either way, and prunes old backups when
+        autoDeleteExpiredBackups is on. An archive that does not verify is a
+        failed backup, and a failed or cancelled run leaves no file behind.
     """
     server_id = params['serverId']
     compression_level = max(0, min(9, int(params.get('compressionLevel', 6))))
@@ -8230,42 +8344,27 @@ def _job_backup(job_id, params, progress, cancel):
     timestamp = datetime.now().strftime('%Y-%m-%dT%H-%M-%S')
     backup_dir = BACKUPS_DIR / server_id
     backup_dir.mkdir(parents=True, exist_ok=True)
+    backup_name = params.get('customName') or f'backup-{timestamp}.zip'
+    backup_path = backup_dir / backup_name
+
+    def on_file(i, total):
+        if cancel and cancel.is_set():
+            raise JobCancelled()
+        if i % 50 == 0:
+            progress(5 + int((i / max(total, 1)) * 80))  # 5–85%
 
     instance = server_manager.servers.get(server_id)
     was_running = instance is not None and instance.is_running()
-    if was_running:
-        progress(2, 'Stopping server…')
-        server_manager.send_command(server_id, "say [Backup] Server is being stopped for a backup...")
-        time.sleep(2)
-        server_manager.stop_server(server_id)
-        for _ in range(60):
-            time.sleep(1)
-            inst = server_manager.servers.get(server_id)
-            if inst is None or not inst.is_running():
-                break
-
-    custom_name = params.get('customName', '')
-    backup_name = custom_name if custom_name else f'backup-{timestamp}.zip'
-    backup_path = backup_dir / backup_name
     try:
-        all_files = [Path(root) / f for root, _, files in os.walk(server_path) for f in files]
-        total = len(all_files) or 1
-        progress(5, 'Archiving files…')
-        with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED,
-                             compresslevel=compression_level) as zipf:
-            for i, fp in enumerate(all_files):
-                if cancel and cancel.is_set():
-                    raise JobCancelled()
-                zipf.write(fp, fp.relative_to(server_path))
-                if i % 50 == 0:
-                    progress(5 + int((i / total) * 80))  # 5–85%
-            zipf.writestr('backup_manifest.json',
-                          json.dumps({'type': 'full', 'created': timestamp,
-                                      'file_count': len(all_files)}, indent=2))
-
-        progress(88, 'Verifying…')
-        size = backup_path.stat().st_size
-        ok, checksum, _verify_err = verify_backup_file(backup_path)
+        with server_manager.maintenance(server_id, 'a backup'):
+            if was_running:
+                progress(2, 'Stopping server…')
+                server_manager.send_command(server_id, "say [Backup] Server is being stopped for a backup...")
+                time.sleep(2)
+                server_manager.stop_and_wait(server_id)
+            progress(5, 'Archiving files…')
+            size, checksum = write_server_backup(server_path, backup_path, compression_level, on_file)
+        progress(88, 'Finishing…')
 
         ext_ok, ext_msg = upload_backup_to_external(backup_path, server_id, backup_name)
         if not ext_ok:
@@ -8273,8 +8372,7 @@ def _job_backup(job_id, params, progress, cancel):
 
         backup_scheduler._log_backup_event(server_id, {
             'type': backup_type, 'backupName': backup_name, 'size': size,
-            'compressionLevel': compression_level, 'verified': ok,
-            'checksum': checksum, 'uploaded_to_external': ext_ok, 'success': True
+            'checksum': checksum, 'success': True
         })
 
         if settings_manager.get_app_settings().get('autoDeleteExpiredBackups', False):
@@ -8292,35 +8390,30 @@ def _job_backup(job_id, params, progress, cancel):
                 created_by=params.get('createdBy'))
             point_id = point['id'] if point else None
 
-        if was_running:
-            progress(95, 'Restarting server…')
-            server_manager.start_server(server_id)
-
-        return {'backup': backup_name, 'size': size, 'verified': ok, 'checksum': checksum,
+        return {'backup': backup_name, 'size': size, 'verified': True, 'checksum': checksum,
                 'rollbackPointId': point_id}
 
     except JobCancelled:
-        try:
-            if backup_path.exists():
-                backup_path.unlink()
-        except Exception:
-            pass
-        if was_running:
-            try:
-                server_manager.start_server(server_id)
-            except Exception:
-                pass
         raise
     except Exception as e:
         backup_scheduler._log_backup_event(server_id, {
             'type': backup_type, 'backupName': backup_name, 'success': False, 'error': str(e)
         })
-        if was_running:
-            try:
-                server_manager.start_server(server_id)
-            except Exception:
-                pass
         raise
+    finally:
+        if was_running:
+            _restart_after_job(server_id)
+
+
+def _restart_after_job(server_id):
+    """Bring back a server a job stopped. Never raises: the job's own outcome
+    is what gets reported, with a console note if the restart did not work."""
+    try:
+        started, message = server_manager.start_server(server_id)
+    except Exception as e:
+        started, message = False, str(e)
+    if not started:
+        print(f"[JobManager] Could not restart {server_id}: {message}")
 
 
 def _job_restore(job_id, params, progress, cancel):
@@ -8332,22 +8425,19 @@ def _job_restore(job_id, params, progress, cancel):
         params: 'serverId' and 'backupName' — the name is already sanitised
             by the submitting route, which is why it is joined directly here.
         progress: Callback(pct, message=None).
-        cancel: threading.Event; honoured only while clearing the directory,
-            not during extraction.
+        cancel: threading.Event; honoured until the new files are swapped in.
 
     Returns:
-        {'backup': backup_name}. Raises on failure, or JobCancelled if the
-        user cancels during the clearing phase.
+        {'backup': backup_name}. Raises on failure, or JobCancelled.
 
     Side effects:
-        **Destructive and only partly reversible.** Stops a running server
-        (a 'say' warning, then up to 60s for a clean exit), then deletes
-        every entry in the server directory before extracting the archive
-        over it via safe_extractall(). A failure or cancellation part-way
-        through the clear leaves the directory emptied — the server is
-        restarted, but its contents are whatever the archive managed to
-        restore. The server is restarted on both the success and failure
-        paths if it was running.
+        Replaces everything in the server directory with the archive's
+        contents. The archive is unpacked into a scratch directory next to the
+        live files first, and only then swapped in by renaming, so a failure
+        or cancellation at any point leaves the server as it was. That needs
+        room for both copies; without it the job fails before touching
+        anything. A running server is stopped for this and started again
+        whatever the outcome.
     """
     server_id = params['serverId']
     backup_name = params['backupName']  # already sanitized in the route
@@ -8370,45 +8460,87 @@ def _job_restore(job_id, params, progress, cancel):
     if bad_member is not None:
         raise Exception(f'Backup is corrupt (bad entry: {bad_member}); nothing was changed')
 
+    if cancel and cancel.is_set():
+        raise JobCancelled()
     instance = server_manager.servers.get(server_id)
     was_running = instance is not None and instance.is_running()
-    if was_running:
-        progress(5, 'Stopping server…')
-        server_manager.send_command(server_id, "say [Restore] Server is being stopped to restore a backup...")
-        time.sleep(2)
-        server_manager.stop_server(server_id)
-        for _ in range(60):
-            time.sleep(1)
-            inst = server_manager.servers.get(server_id)
-            if inst is None or not inst.is_running():
-                break
+    try:
+        with server_manager.maintenance(server_id, 'a restore'):
+            if was_running:
+                progress(15, 'Stopping server…')
+                server_manager.send_command(server_id, "say [Restore] Server is being stopped to restore a backup...")
+                time.sleep(2)
+                server_manager.stop_and_wait(server_id)
+            _replace_directory_from_zip(backup_path, server_path, job_id, progress, cancel)
+        return {'backup': backup_name}
+    finally:
+        if was_running:
+            _restart_after_job(server_id)
+
+
+def _replace_directory_from_zip(zip_path, target_dir, tag, progress, cancel=None):
+    """
+    Make target_dir hold exactly what zip_path contains, or leave it untouched.
+
+    Args:
+        zip_path: Archive, already validated by the caller.
+        target_dir: Live directory whose contents are replaced.
+        tag: Unique suffix for the two scratch directories.
+        progress: Callback(pct, message=None), used from 20% to 90%.
+        cancel: threading.Event, honoured until the swap starts.
+
+    Side effects:
+        Unpacks into target_dir/.mserver-restore-<tag>, moves the current
+        contents into target_dir/.mserver-previous-<tag>, moves the new ones
+        up, then deletes the previous ones. A failure during the swap moves
+        everything back. Everything stays on one filesystem, so the moves are
+        renames.
+    """
+    target_dir = Path(target_dir)
+    staging = target_dir / f'{RESTORE_STAGING_PREFIX}{tag}'
+    previous = target_dir / f'.mserver-previous-{tag}'
+
+    # Unpacked but never swapped in, e.g. the panel was killed mid-restore.
+    for leftover in target_dir.glob(RESTORE_STAGING_PREFIX + '*'):
+        shutil.rmtree(leftover, ignore_errors=True)
 
     try:
-        progress(20, 'Clearing server directory…')
-        for item in server_path.iterdir():
-            if cancel and cancel.is_set():
-                raise JobCancelled()
-            if item.is_dir():
-                shutil.rmtree(item)
-            else:
-                item.unlink()
-
-        progress(45, 'Extracting backup…')
-        with zipfile.ZipFile(backup_path, 'r') as zipf:
-            safe_extractall(zipf, server_path)
-
-        if was_running:
-            progress(90, 'Restarting server…')
-            server_manager.start_server(server_id)
-
-        return {'backup': backup_name}
-    except Exception:
-        if was_running:
-            try:
-                server_manager.start_server(server_id)
-            except Exception:
-                pass
+        with zipfile.ZipFile(zip_path, 'r') as zipf:
+            needed = sum(info.file_size for info in zipf.infolist())
+            free = shutil.disk_usage(target_dir).free
+            if needed > free:
+                raise Exception(
+                    f'Not enough disk space to restore: needs {needed / 1024**3:.1f} GB, '
+                    f'{free / 1024**3:.1f} GB free. Nothing was changed.')
+            progress(20, 'Extracting backup…')
+            staging.mkdir()
+            safe_extractall(zipf, staging)
+        # Raises JobCancelled if that was asked for meanwhile.
+        progress(80, 'Replacing server files…')
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
         raise
+
+    moved_out, moved_in = [], []
+    try:
+        previous.mkdir()
+        for item in list(target_dir.iterdir()):
+            if item not in (staging, previous):
+                item.rename(previous / item.name)
+                moved_out.append(item.name)
+        for item in list(staging.iterdir()):
+            item.rename(target_dir / item.name)
+            moved_in.append(item.name)
+    except BaseException:
+        for name in moved_in:
+            (target_dir / name).rename(staging / name)
+        for name in moved_out:
+            (previous / name).rename(target_dir / name)
+        previous.rmdir()
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    staging.rmdir()
+    shutil.rmtree(previous, ignore_errors=True)
 
 
 def _job_delete_server(job_id, params, progress, cancel):
@@ -8437,6 +8569,8 @@ def _job_delete_server(job_id, params, progress, cancel):
     progress(10, 'Stopping server…')
     # delete_server() stops the server, removes files (if requested), and the DB row.
     # rmtree is not interruptible mid-call, so this job is best-effort cancellable.
+    if server_id in server_manager.copying:
+        raise Exception('This server is still being copied. Cancel the duplicate task or wait for it to finish.')
     progress(40, 'Removing files…' if delete_files else 'Removing configuration…')
     ok = server_manager.delete_server(server_id, delete_files=delete_files)
     if not ok:
@@ -8500,7 +8634,8 @@ def _job_duplicate_server(job_id, params, progress, cancel):
         copy's server.properties, and rebuilds its managed.conf from the
         original's with the copy's id, name, owner and port. The target stays
         in server_manager.copying until this returns, so it cannot be started
-        half-copied. A failure leaves the partial copy for the owner to delete.
+        half-copied. If the job fails or is cancelled the partial copy is
+        deleted again (_abort_duplicate_server).
     """
     source_id, target_id = params['sourceId'], params['targetId']
     try:
@@ -8562,7 +8697,19 @@ def _job_duplicate_server(job_id, params, progress, cancel):
         })
         server_manager._write_managed_conf(target_dir, managed)
         progress(100, f'Copied {len(files)} files')
+        server_manager.copying.discard(target_id)
         return {'serverId': target_id, 'files': len(files)}
+    except FileNotFoundError as e:
+        raise Exception(f'A file disappeared while it was being copied ({e.filename}). '
+                        f'Stop the original server and try again.')
+
+
+def _abort_duplicate_server(params):
+    """Remove the half-made copy of a duplicate job that did not finish. The
+    row and directory were created for this job alone; the original is untouched."""
+    target_id = params['targetId']
+    try:
+        server_manager.delete_server(target_id, delete_files=True)
     finally:
         server_manager.copying.discard(target_id)
 
@@ -8605,19 +8752,18 @@ def _job_zip_download(job_id, params, progress, cancel):
     total = len(all_files) or 1
     progress(2, 'Archiving files…')
     try:
-        with zipfile.ZipFile(out_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+        with zipfile.ZipFile(out_path, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
             for i, fp in enumerate(all_files):
                 if cancel and cancel.is_set():
                     raise JobCancelled()
-                zf.write(str(fp), str(fp.relative_to(full_path)))
+                try:
+                    zf.write(str(fp), str(fp.relative_to(full_path)))
+                except FileNotFoundError:
+                    continue  # deleted by the live server since it was listed
                 if i % 25 == 0:
                     progress(2 + int((i / total) * 96))  # 2–98%
-    except JobCancelled:
-        try:
-            if out_path.exists():
-                out_path.unlink()
-        except Exception:
-            pass
+    except BaseException:
+        out_path.unlink(missing_ok=True)
         raise
 
     size = out_path.stat().st_size
@@ -8700,7 +8846,7 @@ job_manager.register('restore', _job_restore)
 job_manager.register('delete_server', _job_delete_server)
 job_manager.register('zip_download', _job_zip_download)
 job_manager.register('jar_download', _job_jar_download)
-job_manager.register('duplicate_server', _job_duplicate_server)
+job_manager.register('duplicate_server', _job_duplicate_server, on_abort=_abort_duplicate_server)
 
 
 def _cleanup_job_artifacts(max_age_hours=24):
@@ -8852,6 +8998,13 @@ def safe_extractall(zipf, dest_dir, skip=None):
     if skip is not None:
         members = [info for info in zipf.infolist() if not skip(info.filename)]
     zipf.extractall(dest_dir, members)
+    # extractall() drops permissions; a launcher or bedrock_server restored
+    # without its execute bit cannot be started again.
+    for info in (members if members is not None else zipf.infolist()):
+        if not info.is_dir() and (info.external_attr >> 16) & 0o100:
+            path = Path(dest_dir) / info.filename
+            if path.is_file():
+                path.chmod(path.stat().st_mode | 0o111)
 
 
 def reject_if_not_zip(saved_path):
@@ -19969,6 +20122,7 @@ def _graceful_shutdown(signum=None, frame=None):
     Sends the 'stop' command to each server and waits up to 60 seconds for
     them to save and shut down before allowing the process to end.
     """
+    server_manager.shutting_down = True
     stats_manager.stop()
 
     running_ids = [
@@ -19985,6 +20139,7 @@ def _graceful_shutdown(signum=None, frame=None):
                     cfg = server_manager.get_server_config(server_id)
                     name = cfg.get('name', server_id) if cfg else server_id
                     print(f"[Shutdown] Sending stop to '{name}' ({server_id})")
+                    inst._intentional_stop = True
                     inst.send_command('stop')
             except Exception as e:
                 print(f"[Shutdown] Error stopping {server_id}: {e}")
@@ -19994,7 +20149,7 @@ def _graceful_shutdown(signum=None, frame=None):
         while time.time() < deadline:
             if not any(
                 inst.is_running()
-                for inst in server_manager.servers.values()
+                for inst in list(server_manager.servers.values())
             ):
                 break
             time.sleep(1)
