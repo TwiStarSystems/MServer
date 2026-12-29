@@ -1054,7 +1054,7 @@ async function loadTools() {
     container.innerHTML = `
       <div class="no-tools">
         <h3>Failed to Load Tools</h3>
-        <p>${err.message}</p>
+        <p>${escapeHtml(err.message)}</p>
       </div>
     `;
   }
@@ -1106,7 +1106,7 @@ async function uploadTool(input) {
     
     if (response.ok && result.success) {
       statusDiv.className = 'upload-status success';
-      statusDiv.innerHTML = `✅ ${result.message}`;
+      statusDiv.innerHTML = `✅ ${escapeHtml(result.message)}`;
       
       // Reload tools list
       loadTools();
@@ -1117,11 +1117,11 @@ async function uploadTool(input) {
       }, 3000);
     } else {
       statusDiv.className = 'upload-status error';
-      statusDiv.innerHTML = `❌ ${result.error || 'Upload failed'}`;
+      statusDiv.innerHTML = `❌ ${escapeHtml(result.error || 'Upload failed')}`;
     }
   } catch (err) {
     statusDiv.className = 'upload-status error';
-    statusDiv.innerHTML = `❌ Error: ${err.message}`;
+    statusDiv.innerHTML = `❌ Error: ${escapeHtml(err.message)}`;
   }
   
   // Clear the input so the same file can be selected again
@@ -1680,7 +1680,7 @@ async function selectServerType(typeId, typeInfo) {
     
     renderVersions(allVersions);
   } catch (err) {
-    versionsList.innerHTML = `<div class="error-text">Failed to load versions: ${err.message}</div>`;
+    versionsList.innerHTML = `<div class="error-text">Failed to load versions: ${escapeHtml(err.message)}</div>`;
   }
 }
 
@@ -1977,7 +1977,7 @@ async function loadJarBucketDownloaded() {
     container.innerHTML = html || '<div class="no-jars-text">No downloaded JARs yet</div>';
     
   } catch (err) {
-    container.innerHTML = `<div class="error-text">Failed to load files: ${err.message}</div>`;
+    container.innerHTML = `<div class="error-text">Failed to load files: ${escapeHtml(err.message)}</div>`;
   }
 }
 
@@ -2309,7 +2309,7 @@ async function loadUsers() {
     document.getElementById('users-list').innerHTML = `
       <div class="user-mgmt-empty">
         <h3>Error Loading Users</h3>
-        <p>${err.message}</p>
+        <p>${escapeHtml(err.message)}</p>
       </div>
     `;
   }

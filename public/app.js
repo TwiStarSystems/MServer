@@ -1037,7 +1037,7 @@ function renderServerList() {
     const statusTexts = {
       'stopped': 'Stopped',
       'starting': 'Starting...',
-      'running': server.port ? `Running - ${server.port}` : 'Running',
+      'running': server.port ? `Running - ${escapeHtml(String(server.port))}` : 'Running',
       'stopping': 'Stopping...',
       'unresponsive': 'Unresponsive'
     };
@@ -1324,7 +1324,7 @@ function showMissingFieldsModal(missingFields, currentData) {
         `;
         break;
       case 'Owner':
-        inputHtml = `<input type="text" id="missing-${field}" class="form-control" placeholder="Username" value="${currentUser?.username || 'admin'}" required>`;
+        inputHtml = `<input type="text" id="missing-${field}" class="form-control" placeholder="Username" value="${escapeAttrValue(currentUser?.username || 'admin')}" required>`;
         break;
       case 'ServerName':
         inputHtml = `<input type="text" id="missing-${field}" class="form-control" placeholder="Server name" value="${escapeAttrValue(server?.name || '')}" required>`;
@@ -3547,6 +3547,7 @@ async function importServer(e) {
       await loadServers();
       selectServer(result.serverId);
     }
+    if (result.warning) showNotification(result.warning, 'warning');
     
     closeServerModal();
     submitBtn.textContent = originalText;
@@ -5367,10 +5368,16 @@ function closeCreateBackupModal() {
   document.getElementById('create-backup-modal').classList.remove('active');
 }
 
+// Value of a number input; `fallback` only when it is not a number, so 0 stays 0.
+function numberInput(id, fallback) {
+  const value = parseInt(document.getElementById(id).value, 10);
+  return Number.isNaN(value) ? fallback : value;
+}
+
 async function createBackup() {
   if (!currentServerId) return;
 
-  const compressionLevel = parseInt(document.getElementById('backup-compression-level').value) || 6;
+  const compressionLevel = numberInput('backup-compression-level', 6);
   const customName = document.getElementById('backup-custom-name').value.trim();
 
   closeCreateBackupModal();
@@ -5423,7 +5430,7 @@ async function confirmRestore() {
     openJobsPanel();
   } catch (error) {
     console.error('Failed to start restore:', error);
-    showNotification('Failed to start restore', 'error');
+    showNotification('Failed to start restore: ' + error.message, 'error');
   }
 }
 
@@ -5461,7 +5468,7 @@ async function confirmRenameBackup() {
     loadBackups();
   } catch (error) {
     console.error('Failed to rename backup:', error);
-    showNotification('Failed to rename backup', 'error');
+    showNotification('Failed to rename backup: ' + error.message, 'error');
   }
 }
 
@@ -5684,7 +5691,7 @@ async function loadScheduleIntoModal() {
     if (data.schedule) {
       const s = data.schedule;
       document.getElementById('schedule-type').value = s.type || 'daily';
-      document.getElementById('schedule-hour').value = s.hour || 3;
+      document.getElementById('schedule-hour').value = s.hour ?? 3;
       document.getElementById('schedule-minute').value = s.minute || 0;
       document.getElementById('schedule-day').value = s.dayOfWeek || 0;
       document.getElementById('schedule-cron').value = s.cron || '';
@@ -5739,11 +5746,11 @@ async function saveSchedule() {
   const scheduleData = {
     enabled: true,
     type: type,
-    hour: parseInt(document.getElementById('schedule-hour').value) || 3,
+    hour: numberInput('schedule-hour', 3),
     minute: parseInt(document.getElementById('schedule-minute').value) || 0,
     dayOfWeek: parseInt(document.getElementById('schedule-day').value) || 0,
     cron: document.getElementById('schedule-cron').value,
-    compressionLevel: parseInt(document.getElementById('schedule-compression-level').value) || 6,
+    compressionLevel: numberInput('schedule-compression-level', 6),
     stopServer: document.getElementById('schedule-stop-server').checked,
     restartAfter: document.getElementById('schedule-restart-after').checked
   };
@@ -5761,7 +5768,7 @@ async function saveSchedule() {
     }
   } catch (error) {
     console.error('Failed to save schedule:', error);
-    showNotification('Failed to save backup schedule', 'error');
+    showNotification('Failed to save backup schedule: ' + error.message, 'error');
   }
 }
 
@@ -5770,14 +5777,13 @@ async function deleteExpiredBackups() {
   if (!await confirmAction('Delete all backups beyond the retention limit for this server?', { title: 'Delete Expired Backups', icon: '🗑️', okText: 'Delete Expired', okClass: 'btn-danger' })) return;
   try {
     const result = await apiRequest(`/api/servers/${currentServerId}/backups/delete-expired`, { method: 'POST' });
-    if (result.success) {
+    if (result.success && !result.pending) {
       showNotification(`Deleted ${result.deleted} expired backup(s)`, 'success');
       loadBackups();
     }
   } catch (error) {
     console.error('Failed to delete expired backups:', error);
-    const msg = error?.data?.error || 'Failed to delete expired backups';
-    showNotification(msg, 'error');
+    showNotification(error.message || 'Failed to delete expired backups', 'error');
   }
 }
 
@@ -7608,10 +7614,11 @@ async function toggleWhitelistSetting() {
     const result = await apiRequest(`/api/servers/${currentServerId}/players/whitelist-toggle`, {
       method: 'PATCH'
     });
+    if (result.pending) return;
     updateWhitelistToggleBtn(result.enabled, true);
     showNotification(`${whitelistLabel()} ${result.enabled ? 'enabled' : 'disabled'}. Restart server for changes to take effect.`, 'success');
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7624,7 +7631,7 @@ async function whitelistPlayerByUuid(uuid) {
     showNotification(result.message || 'Player added to whitelist', 'success');
     loadAllPlayerData();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7639,7 +7646,7 @@ async function banPlayerByUuid(uuid) {
     showNotification(result.message || 'Player has been banned', 'success');
     loadAllPlayerData();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7737,7 +7744,7 @@ async function addOperator() {
     showNotification(result.message || `${name} added as operator`, 'success');
     loadOperators();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7789,7 +7796,7 @@ async function saveOperator() {
     showNotification(result.message || 'Operator updated', 'success');
     loadOperators();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7808,7 +7815,7 @@ async function removeOperator(uuid, name) {
     showNotification(result.message || `${name} removed from operators`, 'success');
     loadOperators();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7822,7 +7829,7 @@ async function makePlayerOp(uuid) {
     showNotification(result.message || 'Player added as operator', 'success');
     loadAllPlayerData();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7866,7 +7873,7 @@ async function addToWhitelist() {
     showNotification(result.message || `${name} added to the ${whitelistLabel().toLowerCase()}`, 'success');
     loadWhitelist();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7884,7 +7891,7 @@ async function removeFromWhitelist(uuid, name) {
     showNotification(result.message || `${name} removed from the ${label}`, 'success');
     loadWhitelist();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7924,16 +7931,17 @@ async function banPlayer() {
   }
   
   try {
-    await apiRequest(`/api/servers/${currentServerId}/players/banned`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/players/banned`, {
       method: 'POST',
       body: JSON.stringify({ name, reason, expires })
     });
     
     closeBanPlayerModal();
+    if (result.pending) return;
     showNotification(`${name} has been banned`, 'success');
     loadBannedPlayers();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7941,14 +7949,15 @@ async function unbanPlayer(uuid, name) {
   if (!await confirmAction(`Unban ${name}?`, { title: 'Unban Player', icon: '🚫', okText: 'Unban', okClass: 'btn-success' })) return;
   
   try {
-    await apiRequest(`/api/servers/${currentServerId}/players/banned/${uuid}`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/players/banned/${uuid}`, {
       method: 'DELETE'
     });
-    
+    if (result.pending) return;
+
     showNotification(`${name} has been unbanned`, 'success');
     loadBannedPlayers();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7995,12 +8004,12 @@ async function kickPlayerOnline(name) {
     showNotification(result.message || `${name} has been kicked`, 'success');
     loadOnlinePlayers();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
 async function banPlayerOnline(name) {
-  const reason = prompt(`Reason for banning ${name}:`) ?? '';
+  const reason = prompt(`Reason for banning ${name}:`);
   if (reason === null) return;
   try {
     const result = await apiRequest(`/api/servers/${currentServerId}/players/banned`, {
@@ -8010,7 +8019,7 @@ async function banPlayerOnline(name) {
     showNotification(result.message || `${name} has been banned`, 'success');
     loadAllPlayerData();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8035,11 +8044,11 @@ async function viewPlayerStats(uuid) {
         <h4 style="margin-bottom: 8px;">Highlights</h4>
         <table class="players-table">
           <tr><td>⏱ Playtime</td><td><strong>${playtimeHours} hours</strong></td></tr>
-          <tr><td>💀 Deaths</td><td><strong>${h.deaths || 0}</strong></td></tr>
-          <tr><td>⚔️ Player Kills</td><td><strong>${h.playerKills || 0}</strong></td></tr>
-          <tr><td>🐾 Mob Kills</td><td><strong>${h.mobKills || 0}</strong></td></tr>
+          <tr><td>💀 Deaths</td><td><strong>${escapeHtml(String(h.deaths || 0))}</strong></td></tr>
+          <tr><td>⚔️ Player Kills</td><td><strong>${escapeHtml(String(h.playerKills || 0))}</strong></td></tr>
+          <tr><td>🐾 Mob Kills</td><td><strong>${escapeHtml(String(h.mobKills || 0))}</strong></td></tr>
           <tr><td>🏃 Distance Walked</td><td><strong>${distanceKm} km</strong></td></tr>
-          <tr><td>⬆️ Jumps</td><td><strong>${h.jumps || 0}</strong></td></tr>
+          <tr><td>⬆️ Jumps</td><td><strong>${escapeHtml(String(h.jumps || 0))}</strong></td></tr>
         </table>
       </div>
       <details>
@@ -8048,7 +8057,7 @@ async function viewPlayerStats(uuid) {
           <thead><tr><th>Statistic</th><th>Value</th></tr></thead>
           <tbody>
             ${Object.entries(allStats).sort((a,b) => a[0].localeCompare(b[0])).map(([k,v]) =>
-              `<tr><td>${escapeHtml(k)}</td><td>${v}</td></tr>`
+              `<tr><td>${escapeHtml(k)}</td><td>${escapeHtml(String(v))}</td></tr>`
             ).join('')}
           </tbody>
         </table>
@@ -8081,10 +8090,10 @@ async function viewPlayerInventory(uuid) {
       if (!filled.length) return '<p style="color:var(--text-muted);font-style:italic;">Empty</p>';
       return `<ul style="margin:0;padding-left:20px;font-size:0.9em;">${
         filled.map(item => {
-          const id = (item.id || '').replace('minecraft:', '');
+          const id = String(item.id || '').replace('minecraft:', '');
           const count = item.Count || item.count || 1;
           const slot = item.Slot !== undefined ? `[${item.Slot}] ` : '';
-          return `<li>${escapeHtml(slot)}<strong>${escapeHtml(id)}</strong> ×${count}</li>`;
+          return `<li>${escapeHtml(slot)}<strong>${escapeHtml(id)}</strong> ×${escapeHtml(String(count))}</li>`;
         }).join('')
       }</ul>`;
     }
@@ -8092,8 +8101,8 @@ async function viewPlayerInventory(uuid) {
     content.innerHTML = `
       <div style="margin-bottom:8px;">
         <strong>Health:</strong> ${data.health != null ? Math.round(data.health * 5) + '%' : '—'} &nbsp;
-        <strong>Food:</strong> ${data.food != null ? data.food + '/20' : '—'} &nbsp;
-        <strong>XP Level:</strong> ${data.xpLevel != null ? data.xpLevel : '—'} &nbsp;
+        <strong>Food:</strong> ${data.food != null ? escapeHtml(String(data.food)) + '/20' : '—'} &nbsp;
+        <strong>XP Level:</strong> ${data.xpLevel != null ? escapeHtml(String(data.xpLevel)) : '—'} &nbsp;
         <strong>Game Mode:</strong> ${escapeHtml(gameType)}
       </div>
       <div style="margin-bottom:12px;"><strong>🗡️ Armor</strong>${renderItems(data.armor)}</div>
@@ -8188,20 +8197,21 @@ async function banIp() {
     showNotification(result.message || `${ip} has been banned`, 'success');
     loadBannedIPs();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
 async function unbanIp(ip) {
   if (!await confirmAction(`Unban IP ${ip}?`, { title: 'Unban IP', icon: '🌐', okText: 'Unban', okClass: 'btn-success' })) return;
   try {
-    await apiRequest(`/api/servers/${currentServerId}/players/banned-ips/${encodeURIComponent(ip)}`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/players/banned-ips/${encodeURIComponent(ip)}`, {
       method: 'DELETE'
     });
+    if (result.pending) return;
     showNotification(`${ip} has been unbanned`, 'success');
     loadBannedIPs();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8336,7 +8346,7 @@ async function sendPlayerMessage() {
     });
     showNotification(result.message || 'Message sent', 'success');
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8469,7 +8479,7 @@ async function saveScheduledMessage() {
     loadScheduledMessages();
     showNotification(msgId ? 'Message updated' : 'Message created', 'success');
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8479,7 +8489,7 @@ async function editScheduledMessage(msgId) {
     const msg = (data.messages || []).find(m => m.id === msgId);
     if (msg) openScheduledMsgModal(msg);
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8491,7 +8501,7 @@ async function toggleScheduledMessage(msgId, enable) {
     loadScheduledMessages();
     showNotification(enable === 'true' || enable === true ? 'Message enabled' : 'Message disabled', 'success');
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8502,7 +8512,7 @@ async function deleteScheduledMessage(msgId) {
     loadScheduledMessages();
     showNotification('Message deleted', 'success');
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8521,7 +8531,7 @@ async function testScheduledMessage(msgId) {
     });
     showNotification('Test message sent', 'success');
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
