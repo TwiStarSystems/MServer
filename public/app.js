@@ -1396,12 +1396,13 @@ async function submitMissingFields(e) {
   }
   
   try {
-    await apiRequest(`/api/servers/${currentServerId}/managed/update`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/managed/update`, {
       method: 'POST',
       body: JSON.stringify(data)
     });
     
     closeMissingFieldsModal();
+    if (result.pending) return;
     showNotification('Configuration updated successfully', 'success');
     
     // Try starting the server again
@@ -3318,8 +3319,11 @@ async function createFreshServer(e) {
         const errorData = await uploadResponse.json().catch(() => ({}));
         throw new Error(errorData.error || 'Failed to upload JAR file');
       }
+      const uploadResult = await uploadResponse.json();
       
-      updateProgress('Server created successfully!', 100);
+      updateProgress(uploadResult.pending
+        ? 'Server created. Its JAR is waiting for admin approval.'
+        : 'Server created successfully!', 100);
       await new Promise(r => setTimeout(r, 1000));
       
       await loadServers();
@@ -3732,6 +3736,11 @@ async function importWorld(e) {
       selectServer(serverResult.serverId);
       closeServerModal();
       showNotification(`Server created but world import failed: ${worldResult.error}`, 'warning');
+    } else if (worldResult.pending) {
+      await loadServers();
+      selectServer(serverResult.serverId);
+      closeServerModal();
+      showNotification('Server created. Its world is waiting for admin approval.', 'info');
     } else {
       updateProgress('Server created with world!', 100);
       await new Promise(r => setTimeout(r, 800));
@@ -4080,7 +4089,9 @@ async function submitVersionChange(e) {
       })
     });
 
-    if (result.success) {
+    if (result.pending) {
+      closeVersionChangeModal();
+    } else if (result.success) {
       showNotification(`Version changed successfully from ${result.oldVersion} to ${result.newVersion}`, 'success');
       // Surface the one-way conversion / downgrade warning returned by the server.
       if (result.warning) {
@@ -4765,12 +4776,13 @@ async function saveFile() {
   
   try {
     const content = document.getElementById('file-content').value;
-    await apiRequest(`/api/servers/${currentServerId}/files/write`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/files/write`, {
       method: 'POST',
       body: JSON.stringify({ path: currentEditingFile, content })
     });
     
     closeFileEditor();
+    if (result.pending) return;
     showNotification('File saved successfully', 'success');
   } catch (error) {
     console.error('Failed to save file:', error);
@@ -5164,7 +5176,7 @@ async function saveNbtFile() {
   if (!currentServerId || !currentNbtFile || !currentNbtData) return;
   
   try {
-    await apiRequest(`/api/servers/${currentServerId}/nbt/write`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/nbt/write`, {
       method: 'POST',
       body: JSON.stringify({
         path: currentNbtFile,
@@ -5173,6 +5185,7 @@ async function saveNbtFile() {
       })
     });
     
+    if (result.pending) return;
     showNotification('NBT file saved successfully', 'success');
   } catch (error) {
     console.error('Failed to save NBT file:', error);
@@ -5300,7 +5313,9 @@ async function uploadFile(file) {
     });
     
     const result = await response.json();
-    if (result.success) {
+    if (result.pending) {
+      showNotification(result.message, 'info');
+    } else if (result.success) {
       showNotification('File uploaded successfully', 'success');
       loadFiles(currentPath);
     } else {
@@ -5428,12 +5443,13 @@ async function confirmRestore() {
   if (!currentServerId || !_restoreTargetName) return;
   const name = _restoreTargetName;
   closeRestoreModal();
-  showNotification('🔄 Restore started. The server will be stopped, files replaced, then restarted.', 'info');
   try {
-    await apiRequest(`/api/servers/${currentServerId}/backups/restore`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/backups/restore`, {
       method: 'POST',
       body: JSON.stringify({ name })
     });
+    if (result.pending) return;
+    showNotification('🔄 Restore started. The server will be stopped, files replaced, then restarted.', 'info');
     openJobsPanel();
   } catch (error) {
     console.error('Failed to start restore:', error);
@@ -5507,7 +5523,9 @@ async function importBackupFile(file) {
       showNotification(`Import failed: ${result.error}`, 'error');
       return;
     }
-    if (result.success) {
+    if (result.pending) {
+      showNotification(result.message, 'info');
+    } else if (result.success) {
       showNotification(`✅ Backup imported: ${result.backup} (${formatBytes(result.size)})`, 'success');
       loadBackups();
     }
@@ -5768,7 +5786,9 @@ async function saveSchedule() {
       body: JSON.stringify(scheduleData)
     });
     
-    if (result.success) {
+    if (result.pending) {
+      closeScheduleModal();
+    } else if (result.success) {
       showNotification('Backup schedule saved successfully!', 'success');
       closeScheduleModal();
       loadBackupSchedule();
@@ -6011,17 +6031,17 @@ async function saveTask() {
     };
     
     if (editingTaskId) {
-      await apiRequest(`/api/servers/${currentServerId}/tasks/${editingTaskId}`, {
+      const result = await apiRequest(`/api/servers/${currentServerId}/tasks/${editingTaskId}`, {
         method: 'PUT',
         body: JSON.stringify(taskData)
       });
-      showNotification('Task updated successfully', 'success');
+      if (!result.pending) showNotification('Task updated successfully', 'success');
     } else {
-      await apiRequest(`/api/servers/${currentServerId}/tasks`, {
+      const result = await apiRequest(`/api/servers/${currentServerId}/tasks`, {
         method: 'POST',
         body: JSON.stringify(taskData)
       });
-      showNotification('Task created successfully', 'success');
+      if (!result.pending) showNotification('Task created successfully', 'success');
     }
     
     closeTaskModal();
@@ -6292,6 +6312,11 @@ async function uploadMod(file, type) {
     if (!response.ok) {
       const error = await response.json();
       throw new Error(error.error || 'Upload failed');
+    }
+    const result = await response.json();
+    if (result.pending) {
+      showNotification(result.message, 'info');
+      return;
     }
     
     showNotification('Mod uploaded successfully', 'success');
@@ -7605,6 +7630,7 @@ function updateWhitelistToggleBtn(enabled, available) {
     return;
   }
   btn.disabled = false;
+  btn.dataset.enabled = enabled ? 'true' : 'false';
   if (enabled) {
     btn.textContent = `✅ ${short}: ON`;
     btn.className = 'btn btn-small btn-success';
@@ -7618,8 +7644,10 @@ function updateWhitelistToggleBtn(enabled, available) {
 
 async function toggleWhitelistSetting() {
   try {
+    const btn = document.getElementById('whitelist-toggle-btn');
     const result = await apiRequest(`/api/servers/${currentServerId}/players/whitelist-toggle`, {
-      method: 'PATCH'
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: btn.dataset.enabled !== 'true' })
     });
     if (result.pending) return;
     updateWhitelistToggleBtn(result.enabled, true);
@@ -9460,10 +9488,14 @@ async function saveProperties() {
   });
   
   try {
-    await apiRequest(`/api/servers/${currentServerId}/properties`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/properties`, {
       method: 'POST',
       body: JSON.stringify({ properties: updatedProperties })
     });
+    if (result.pending) {
+      loadProperties(); // Back to the values that still apply
+      return;
+    }
     
     showNotification('Properties saved successfully. Restart the server for changes to take effect.', 'success');
     loadProperties(); // Reload to show saved state
@@ -9573,6 +9605,11 @@ async function uploadResourcePack(file) {
     }
     
     const data = await response.json();
+    if (data.pending) {
+      showNotification(data.message, 'info');
+      loadResourcePack();
+      return;
+    }
     
     showNotification('Resource pack uploaded successfully!', 'success');
     
@@ -9599,11 +9636,11 @@ async function deleteResourcePack() {
   statusDiv.innerHTML = '<div class="loading">Deleting resource pack...</div>';
   
   try {
-    await apiRequest(`/api/servers/${currentServerId}/resourcepack`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/resourcepack`, {
       method: 'DELETE'
     });
     
-    showNotification('Resource pack deleted successfully', 'success');
+    if (!result.pending) showNotification('Resource pack deleted successfully', 'success');
     loadResourcePack();
   } catch (error) {
     statusDiv.innerHTML = `<div class="error-message">Delete failed: ${escapeHtml(error.message)}</div>`;
@@ -9664,16 +9701,21 @@ async function loadCannedCommands() {
   }
 }
 
+// Resolves to true once the commands are saved, false if that failed or is
+// waiting for approval; the list then goes back to what the server has.
 async function saveCannedCommandsToServer() {
-  if (!currentServerId) return;
+  if (!currentServerId) return false;
   try {
-    await apiRequest(`/api/servers/${currentServerId}/canned-commands`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/canned-commands`, {
       method: 'PUT',
       body: JSON.stringify({ autoExecute: _autoExec, commands: _cannedCommands })
     });
+    if (!result.pending) return true;
+    loadCannedCommands();
   } catch (err) {
     showNotification('Failed to save commands: ' + err.message, 'error');
   }
+  return false;
 }
 
 function renderCannedCommandsGrid() {
@@ -9790,8 +9832,7 @@ async function saveAddCmdModal() {
   closeAddCmdModal();
   renderCannedCommandsGrid();
   renderCannedCommandsTable();
-  await saveCannedCommandsToServer();
-  showNotification('Command saved', 'success');
+  if (await saveCannedCommandsToServer()) showNotification('Command saved', 'success');
 }
 
 async function deleteCannedCommand(idx) {

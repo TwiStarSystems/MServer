@@ -3589,11 +3589,12 @@ const POLICY_DEFS = [
   { key: 'registration',     label: 'User Registration',    desc: 'New user account sign-ups' },
   { key: 'serverCreate',     label: 'Server Creation',      desc: 'Creating new game servers' },
   { key: 'serverDelete',     label: 'Server Deletion',      desc: 'Deleting game servers' },
-  { key: 'serverEdit',       label: 'Server Settings',      desc: 'Editing server configuration and properties' },
-  { key: 'serverLifecycle',  label: 'Server Start/Stop',    desc: 'Starting, stopping, and restarting servers' },
-  { key: 'backupCreate',     label: 'Backup Creation',      desc: 'Creating server backups' },
+  { key: 'serverEdit',       label: 'Server Settings',      desc: 'Editing server configuration and properties, and changing the version' },
+  { key: 'serverLifecycle',  label: 'Server Start/Stop',    desc: 'Starting, stopping, and restarting servers, also by scheduled task' },
+  { key: 'backupCreate',     label: 'Backup Creation',      desc: 'Creating and scheduling server backups' },
   { key: 'backupDelete',     label: 'Backup Deletion',      desc: 'Deleting server backups' },
-  { key: 'fileUpload',       label: 'File Uploads',         desc: 'Uploading files to server directories' },
+  { key: 'backupRestore',    label: 'Backup Restores',      desc: 'Restoring a backup or rolling a server back' },
+  { key: 'fileUpload',       label: 'File Changes',         desc: 'Uploading, editing, and deleting server files, including worlds, JARs, and resource packs' },
   { key: 'modManagement',    label: 'Mod Management',       desc: 'Installing, enabling, disabling, or deleting mods/plugins' },
   { key: 'playerManagement', label: 'Player Management',    desc: 'Whitelist, ban, op, and kick operations' },
 ];
@@ -3684,8 +3685,12 @@ async function loadPendingActions() {
     list.innerHTML = `<div class="approval-items">
       ${actions.map(a => {
         const payloadPreview = Object.entries(a.payload || {})
-          .filter(([k]) => k !== 'serverName')
-          .map(([k, v]) => `${escapeHtml(k)}: ${escapeHtml(String(v))}`)
+          .filter(([k]) => !['serverName', 'serverId', 'held'].includes(k))
+          .map(([k, v]) => {
+            const text = k === 'fileSize' ? formatBytes(v)
+              : v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v);
+            return text.includes('\n') ? `${k}:\n${text}` : `${k}: ${text}`;
+          })
           .join('\n');
         return `<div class="pending-action-item">
           <div class="pending-action-header">
@@ -3718,13 +3723,15 @@ async function approvePendingAction(actionId) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({})
     });
-    if (!resp.ok) throw new Error('Failed to approve');
-    showNotification('Action approved and executed', 'success');
-    loadPendingActions();
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || 'The request could not be approved');
+    showNotification(data.executionResult?.jobId
+      ? 'Approved. The task has started.' : 'Action approved and executed', 'success');
   } catch (err) {
     console.error('Failed to approve action:', err);
-    alert('Failed to approve action: ' + err.message);
+    showNotification(err.message, 'error');
   }
+  loadPendingActions();
 }
 
 async function rejectPendingAction(actionId) {

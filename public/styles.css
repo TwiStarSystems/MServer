@@ -6641,7 +6641,9 @@ select.form-control:disabled {
   border-radius: 4px;
   font-size: 0.82rem;
   font-family: monospace;
-  max-height: 120px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
   overflow-y: auto;
 }
 .pending-action-actions {

@@ -292,10 +292,10 @@ CREATE INDEX IF NOT EXISTS idx_jobs_server ON jobs(server_id, created DESC);
 -- ── Pending Actions (approval-gated user requests) ───────────────────────────
 CREATE TABLE IF NOT EXISTS pending_actions (
     id          TEXT PRIMARY KEY,
-    action_type TEXT NOT NULL,              -- registration|serverCreate|serverDelete|serverEdit|serverLifecycle|backupCreate|backupDelete|fileUpload|modManagement|playerManagement
+    action_type TEXT NOT NULL,              -- registration|serverCreate|serverDelete|serverEdit|serverLifecycle|backupCreate|backupDelete|backupRestore|fileUpload|modManagement|playerManagement
     target_id   TEXT,                       -- server_id or other resource id (null for creation)
     user_id     TEXT NOT NULL,              -- who requested the action
-    payload     TEXT NOT NULL DEFAULT '{}', -- JSON: full action parameters
+    payload     TEXT NOT NULL DEFAULT '{}', -- JSON: what the approver is shown; the request itself is in uploads/held/<id>
     status      TEXT NOT NULL DEFAULT 'pending', -- pending|approved|rejected
     reviewed_by TEXT,                       -- admin user_id who acted on it
     review_note TEXT,                       -- optional admin comment

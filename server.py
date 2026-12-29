@@ -48,12 +48,13 @@ from dotenv import load_dotenv
 # module-level env reads in them (e.g. db.py's DB_PATH) see the configured values.
 load_dotenv()
 
-from flask import Flask, request, jsonify, send_from_directory, send_file, session, redirect, make_response
+from flask import Flask, request, jsonify, send_from_directory, send_file, session, redirect, make_response, g as request_g
 from flask_socketio import SocketIO, emit, join_room, leave_room
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_wtf.csrf import CSRFProtect, generate_csrf, CSRFError
 from flask.sessions import SecureCookieSessionInterface
+from werkzeug.datastructures import FileStorage, ImmutableMultiDict
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -235,6 +236,12 @@ limiter = Limiter(
 POLLED_READ_LIMIT = _env_str('RATE_LIMIT_POLLED', '240 per minute')
 
 
+@limiter.request_filter
+def _approved_replay_not_limited():
+    """A request re-run by _replay_held_request() was counted when it was made."""
+    return request_g.get('approved_replay', False)
+
+
 @app.errorhandler(429)
 def handle_rate_limited(e):
     """JSON instead of Flask-Limiter's HTML page, so the frontend can show it."""
@@ -299,6 +306,7 @@ def _env_path(key, default):
 SERVERS_DIR = _env_path('SERVERS_DIR', BASE_DIR / 'servers')
 BACKUPS_DIR = _env_path('BACKUPS_DIR', BASE_DIR / 'backups')
 UPLOADS_DIR = BASE_DIR / 'uploads'
+HELD_REQUESTS_DIR = UPLOADS_DIR / 'held'   # requests waiting for approval, uploads included
 JOBS_TMP_DIR = UPLOADS_DIR / 'jobs'   # prepared zip-download artifacts produced by JobManager
 RESOURCEPACKS_DIR = BASE_DIR / 'public' / 'resourcepacks'
 SETTINGS_PATH = BASE_DIR / 'settings.json'
@@ -387,6 +395,9 @@ STOP_TIMEOUT_SECONDS = max(5, _env_int('STOP_TIMEOUT_SECONDS', 60))
 # Days finished jobs and read/dismissed notifications are kept; 0 = forever.
 HISTORY_RETENTION_DAYS = _env_int('HISTORY_RETENTION_DAYS', 90)
 
+# Disk space that requests waiting for approval may take up together.
+HELD_REQUESTS_MAX_GB = _env_int('HELD_REQUESTS_MAX_GB', 50)
+
 # --- Rollback points (issue #40) ---
 # How long a server must stay up after a risky change before the rollback point
 # taken for it is marked 'verified'. Shorter than this and a crash is assumed to
@@ -407,7 +418,7 @@ RESOURCE_BREACH_SAMPLES = _env_int('RESOURCE_BREACH_SAMPLES', 3)
 RESOURCE_MEMORY_GRACE_PERCENT = _env_int('RESOURCE_MEMORY_GRACE_PERCENT', 25)
 
 # Ensure directories exist
-for directory in [SERVERS_DIR, BACKUPS_DIR, UPLOADS_DIR, JOBS_TMP_DIR, TOOLS_DIR, RESOURCEPACKS_DIR]:
+for directory in [SERVERS_DIR, BACKUPS_DIR, UPLOADS_DIR, HELD_REQUESTS_DIR, JOBS_TMP_DIR, TOOLS_DIR, RESOURCEPACKS_DIR]:
     directory.mkdir(parents=True, exist_ok=True)
 
 
@@ -546,6 +557,7 @@ class SettingsManager:
                 'serverLifecycle':    'allow',
                 'backupCreate':       'allow',
                 'backupDelete':       'allow',
+                'backupRestore':      'allow',
                 'fileUpload':         'allow',
                 'modManagement':      'allow',
                 'playerManagement':   'allow',
@@ -701,8 +713,8 @@ class SettingsManager:
     VALID_POLICIES = {'allow', 'notify', 'require_approval'}
     POLICY_KEYS = {
         'registration', 'serverCreate', 'serverDelete', 'serverEdit',
-        'serverLifecycle', 'backupCreate', 'backupDelete', 'fileUpload',
-        'modManagement', 'playerManagement',
+        'serverLifecycle', 'backupCreate', 'backupDelete', 'backupRestore',
+        'fileUpload', 'modManagement', 'playerManagement',
     }
 
     def get_policies(self):
@@ -4351,7 +4363,8 @@ POLICY_ACTION_LABELS = {
     'serverLifecycle':    'Server Start/Stop/Restart',
     'backupCreate':       'Backup Creation',
     'backupDelete':       'Backup Deletion',
-    'fileUpload':         'File Upload',
+    'backupRestore':      'Backup Restore',
+    'fileUpload':         'File Change',
     'modManagement':      'Mod Management',
     'playerManagement':   'Player Management',
 }
@@ -4359,19 +4372,20 @@ POLICY_ACTION_LABELS = {
 class PendingActionManager:
     """Manages actions that require admin approval before execution."""
 
-    def create(self, action_type, user_id, payload, target_id=None):
+    def create(self, action_type, user_id, payload, target_id=None, action_id=None):
         """
         Queue an action for admin approval instead of running it.
 
         Called by check_action_policy() when the policy for the action type is
-        'require_approval'. The work itself is not stored — only enough to replay
-        it later via _execute_approved_action().
+        'require_approval', after _hold_request() has stored the request
+        itself under the same id.
 
         Args:
             action_type: Policy key, e.g. 'serverDelete' or 'playerManagement'.
             user_id: The requester, notified when the action is reviewed.
-            payload: Everything the replay will need, JSON-encoded into the row.
+            payload: What the approver is shown, JSON-encoded into the row.
             target_id: Usually the server the action applies to.
+            action_id: Id the request is held under.
 
         Returns:
             The new pending action's id, returned to the caller as 'pendingId'.
@@ -4381,7 +4395,7 @@ class PendingActionManager:
             notifies every admin with an 'approval_request' linking to the
             approvals tab. Nothing is executed here.
         """
-        action_id = str(uuid.uuid4())
+        action_id = action_id or str(uuid.uuid4())
         conn = get_db()
         conn.execute(
             '''INSERT INTO pending_actions
@@ -4421,7 +4435,7 @@ class PendingActionManager:
 
     def approve(self, action_id, admin_id, note=None):
         """
-        Approve a queued action and hand it back to the caller to execute.
+        Claim a queued action and hand it back to the caller to execute.
 
         Args:
             action_id: The action to approve.
@@ -4435,11 +4449,9 @@ class PendingActionManager:
             whatever it gets back and must not do so twice (issue #92).
 
         Side effects:
-            Flips the row to 'approved' with the reviewer and timestamp, commits,
-            notifies the requester, and dismisses the outstanding approval-request
-            notifications for this action across every admin who received one.
-            Does NOT execute the action — the route calls
-            _execute_approved_action() with the returned dict.
+            Flips the row to 'approved' with the reviewer and timestamp, and
+            commits. Nobody is told yet: the route executes the action and then
+            calls finish_approval(), or reopen() if it could not be done.
         """
         conn = get_db()
         now = datetime.now(timezone.utc).isoformat()
@@ -4457,10 +4469,22 @@ class PendingActionManager:
         if cur.rowcount == 0:
             return None
 
-        action = self.get_by_id(action_id)
-        if not action:
-            return None
+        return self.get_by_id(action_id)
 
+    def reopen(self, action_id):
+        """Put an action that was approved but could not be done back in the
+        queue, so that it can be tried again or rejected."""
+        conn = get_db()
+        conn.execute(
+            '''UPDATE pending_actions
+               SET status='pending', reviewed_by=NULL, review_note=NULL, reviewed=NULL
+               WHERE id=? AND status='approved' ''', (action_id,))
+        conn.commit()
+
+    def finish_approval(self, action):
+        """Tell the requester that an approved action was done, and dismiss the
+        approval request for every admin who received one."""
+        action_id = action['id']
         label = POLICY_ACTION_LABELS.get(action['actionType'], action['actionType'])
         # Before the notification below: it carries the same ref, so dismissing
         # afterwards took the requester's answer away with the admins' request.
@@ -4470,7 +4494,6 @@ class PendingActionManager:
             f'{label} approved',
             f'Your request for {label} has been approved.',
             ref_type='pending_action', ref_id=action_id)
-        return action
 
     def reject(self, action_id, admin_id, note=None):
         """
@@ -4544,15 +4567,166 @@ pending_action_manager = PendingActionManager()
 
 # ==================== Policy Check Helper ====================
 
+_POLICY_STRICTNESS = {'allow': 0, 'notify': 1, 'require_approval': 2}
+
+
+class HeldRequestsFull(Exception):
+    """Requests waiting for approval already use HELD_REQUESTS_MAX_GB."""
+
+
+@app.errorhandler(HeldRequestsFull)
+def _held_requests_full(e):
+    return api_error('Too much is waiting for approval already. Ask an admin to review '
+                     'the open requests, then try again.', 507)
+
+
+def _file_stamp(path):
+    """Identity of a file's current contents, or None if there is no file."""
+    try:
+        st = Path(path).stat()
+        return [st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+
+
+def _hold_request(action_id, user_id, replay_json=None, replaces=None):
+    """
+    Store the current request, uploaded files included, so that it can be run
+    again by _replay_held_request() once an admin approves it.
+
+    Args:
+        action_id: Pending action it belongs to; names the folder under
+            HELD_REQUESTS_DIR.
+        replay_json: Body to run it with instead of the one that was sent.
+        replaces: File the request overwrites as a whole. If that file changes
+            in the meantime the approval is refused, because running the
+            request would undo the change.
+
+    Raises HeldRequestsFull when the held requests take up too much space.
+    """
+    held_bytes = sum(f.stat().st_size for f in HELD_REQUESTS_DIR.rglob('*') if f.is_file())
+    if held_bytes + (request.content_length or 0) > HELD_REQUESTS_MAX_GB * 1024 ** 3:
+        raise HeldRequestsFull()
+
+    folder = HELD_REQUESTS_DIR / action_id
+    folder.mkdir(parents=True, mode=0o700)
+    try:
+        files = []
+        for i, (field, upload) in enumerate(request.files.items(multi=True)):
+            upload.stream.seek(0)
+            upload.save(str(folder / f'file{i}'))
+            files.append({'field': field, 'filename': upload.filename, 'stored': f'file{i}'})
+        (folder / 'request.json').write_text(json.dumps({
+            'userId': user_id,
+            'method': request.method,
+            'path': quote(request.path, safe='/'),
+            'query': request.query_string.decode('latin-1'),
+            'json': request.get_json(silent=True) if replay_json is None else replay_json,
+            'form': list(request.form.items(multi=True)),
+            'files': files,
+            'replaces': str(replaces) if replaces else None,
+            'replacesStamp': _file_stamp(replaces) if replaces else None,
+        }), encoding='utf-8')
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def _discard_held_request(action_id):
+    """Delete the stored request of an action that has been done or rejected."""
+    shutil.rmtree(HELD_REQUESTS_DIR / action_id, ignore_errors=True)
+
+
+def _replay_held_request(action):
+    """
+    Run a held request through its own route, as the user who made it.
+
+    Every check the route makes is made again, against the server as it is now:
+    the requester must still have access, and the route's own validation and
+    locking apply. Only the action policy (request_g.approved_replay) and the rate
+    limit are skipped.
+
+    Returns (done, result): the route's JSON body, or an error message.
+    """
+    folder = HELD_REQUESTS_DIR / action['id']
+    try:
+        held = json.loads((folder / 'request.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False, 'The stored request is missing. Ask the user to send it again.'
+
+    user = user_manager.get_user(held['userId'])
+    if (not user or not user.get('approved')
+            or (user.get('accountDisabled') and not user.get('disabledAt'))):
+        return False, 'The user who asked for this no longer has an active account.'
+    if held['replaces'] and _file_stamp(held['replaces']) != held['replacesStamp']:
+        return False, ('The file has changed since this was requested, and approving it would undo '
+                       'that change. Reject it and ask the user to make the edit again.')
+
+    uploads = []
+    # A context of its own, so that nothing here reaches the admin's session or request_g.
+    with app.app_context(), app.test_request_context(
+            held['path'], method=held['method'], query_string=held['query'], json=held['json']):
+        try:
+            for f in held['files']:
+                uploads.append((f['field'], FileStorage(
+                    stream=open(folder / f['stored'], 'rb'), filename=f['filename'], name=f['field'])))
+            request.form = ImmutableMultiDict([tuple(item) for item in held['form']])
+            request.files = ImmutableMultiDict(uploads)
+            _begin_session(held['userId'])
+            request_g.approved_replay = True
+            if request.routing_exception:
+                raise request.routing_exception
+            response = app.make_response(app.view_functions[request.endpoint](**request.view_args))
+            body = response.get_json(silent=True) or {}
+            done = response.status_code < 400 and body.get('success') is not False
+            return done, body if done else (body.get('error') or f'HTTP {response.status_code}')
+        except ServerBusy as e:
+            return False, str(e)
+        except Exception as e:
+            app.logger.exception(f'Approved action {action["id"]} failed')
+            return False, str(e)
+        finally:
+            for _field, upload in uploads:
+                upload.close()
+
+
+def _sweep_held_requests():
+    """Delete stored requests that no open action refers to any more."""
+    try:
+        open_ids = {a['id'] for a in pending_action_manager.get_pending()}
+        for folder in HELD_REQUESTS_DIR.iterdir():
+            # An hour's grace: the folder is written before its row, and an
+            # approval that is running right now is not 'pending'.
+            if folder.name not in open_ids and time.time() - folder.stat().st_mtime > 3600:
+                action = pending_action_manager.get_by_id(folder.name)
+                reviewed = action and action.get('reviewed')
+                if reviewed and datetime.now(timezone.utc) - datetime.fromisoformat(reviewed) < timedelta(hours=1):
+                    continue
+                shutil.rmtree(folder, ignore_errors=True)
+    except Exception as e:
+        print(f'[Approvals] Could not clean up held requests: {e}')
+
+
 def check_action_policy(action_type, user, payload, target_id=None,
-                        execute_fn=None, description=None):
+                        execute_fn=None, description=None,
+                        replay_json=None, replaces=None):
     """
     Enforce the action policy for non-admin users.
     Returns (result_dict, http_status_code).
     - 'allow': execute_fn() runs immediately.
     - 'notify': execute_fn() runs, admins are notified.
-    - 'require_approval': action is queued; admins are notified.
+    - 'require_approval': the request is held; admins are notified. Approving
+      it runs the same request again, which then passes this check.
+
+    action_type may be a tuple of policy keys, for something that more than one
+    of them governs: the strictest applies. payload is what the approver sees.
+    See _hold_request() for replay_json and replaces.
     """
+    if request_g.get('approved_replay'):
+        return execute_fn() if execute_fn else ({'allowed': True}, 200)
+
+    if not isinstance(action_type, str):
+        action_type = max(action_type, key=lambda t: _POLICY_STRICTNESS[settings_manager.get_policy(t)])
     is_admin = group_manager.is_admin_group(user.get('groupId'))
     policy = settings_manager.get_policy(action_type)
 
@@ -4577,13 +4751,79 @@ def check_action_policy(action_type, user, payload, target_id=None,
         return {'allowed': True}, 200
 
     # require_approval
-    pending_id = pending_action_manager.create(
-        action_type, user_id, payload, target_id=target_id)
+    pending_id = str(uuid.uuid4())
+    _hold_request(pending_id, user_id, replay_json=replay_json, replaces=replaces)
+    uploaded = [f for f in (HELD_REQUESTS_DIR / pending_id).glob('file*')]
+    if uploaded:
+        payload = {**payload, 'fileSize': sum(f.stat().st_size for f in uploaded)}
+    pending_action_manager.create(
+        action_type, user_id, {**payload, 'held': True}, target_id=target_id, action_id=pending_id)
     return {
         'pending': True,
         'pendingId': pending_id,
         'message': f'Your request for {label} has been submitted and is awaiting admin approval.'
     }, 202
+
+
+def _policy_gate(server_id, action_type, payload, description, **hold):
+    """
+    Apply the action policy to a per-server route before it does its work.
+
+    Args:
+        payload: What an approver is shown.
+        description: Completes "<username> … "<server>"." for admins who are
+            only notified, e.g. 'edited the properties of'.
+        hold: replay_json / replaces, see _hold_request().
+
+    Returns None if the route may go on, else the response to return.
+    """
+    _, user = get_current_user()
+    server_name = (server_manager.get_server_config(server_id) or {}).get('name', server_id)
+    result, status = check_action_policy(
+        action_type, user, {'serverId': server_id, 'serverName': server_name, **payload},
+        target_id=server_id,
+        description=f'{user.get("username", "Unknown")} {description} "{server_name}".', **hold)
+    return None if status == 200 else (jsonify(result), status)
+
+
+# Files in a server's own directory that have a policy of their own.
+_PLAYER_LIST_FILES = {
+    'ops.json', 'whitelist.json', 'banned-players.json', 'banned-ips.json',
+    'permissions.json', 'allowlist.json', '.mserver_bans.json', '.mserver_xuids.json',
+}
+_SERVER_SETUP_FILES = {
+    'server.properties', 'managed.conf', 'canned_commands.conf',
+    'server.jar', 'server.sh', 'bedrock_server',
+}
+
+
+def _file_policies(server_path, relative):
+    """
+    Policy keys that govern a file manager change to this path.
+
+    Always fileUpload, plus the key of whatever the file really is: otherwise
+    the file manager would be a way around the policy on mods, players or
+    server settings.
+    """
+    base = Path(server_path).resolve()
+    full = (base / relative).resolve()
+    parts = full.relative_to(base).parts
+    policies = ['fileUpload']
+    if not parts:
+        return policies
+    if parts[0] in ('mods', 'plugins') and (len(parts) == 1 or full.is_dir() or '.jar' in full.name.lower()):
+        policies.append('modManagement')
+    if parts[-1] in _PLAYER_LIST_FILES or 'playerdata' in parts or 'players' in parts:
+        policies.append('playerManagement')
+    if len(parts) == 1 and parts[0] in _SERVER_SETUP_FILES:
+        policies.append('serverEdit')
+    return tuple(policies)
+
+
+def _preview(text, limit=4000):
+    """Start of a text, for an approver to read."""
+    text = str(text)
+    return text if len(text) <= limit else f'{text[:limit]}\n… ({len(text) - limit} more characters)'
 
 
 # ==================== Authentication Decorators ====================
@@ -9142,6 +9382,11 @@ backup_scheduler.scheduler.add_job(
     next_run_time=datetime.now() + timedelta(seconds=30)
 )
 backup_scheduler.scheduler.add_job(
+    _sweep_held_requests, 'interval', hours=6,
+    id='held_request_cleanup', replace_existing=True,
+    next_run_time=datetime.now() + timedelta(seconds=45)
+)
+backup_scheduler.scheduler.add_job(
     _prune_history, 'interval', hours=24,
     id='history_cleanup', replace_existing=True,
     next_run_time=datetime.now() + timedelta(seconds=60)
@@ -9346,6 +9591,14 @@ def reject_if_not_zip(saved_path):
         Path(saved_path).unlink(missing_ok=True)
         return api_error('Uploaded file is not a valid ZIP/JAR archive', 400)
     return None
+
+
+def _upload_is_zip(upload):
+    """Whether an upload that has not been saved yet is a ZIP/JAR archive."""
+    upload.stream.seek(0)
+    is_zip = zipfile.is_zipfile(upload.stream)
+    upload.stream.seek(0)
+    return is_zip
 
 
 # Magic-number signatures for the image types accepted for the branding favicon.
@@ -10672,14 +10925,15 @@ def api_approve_pending_action(action_id):
 
     Returns:
         200 api_success(executionResult=<what the replay returned>); 404 if
-        the action does not exist or has already been reviewed. Guarded by
-        'panel.approvals.manage'.
+        the action does not exist or has already been reviewed; 409 with the
+        reason if it could not be done, in which case it stays in the queue.
+        Guarded by 'panel.approvals.manage'.
 
     Side effects:
-        Marks the action approved, notifies the requester, and executes the
-        deferred work via _execute_approved_action() — which for a job-backed
-        action only *starts* it. Approving is idempotent: a repeat call is a
-        404 rather than a second execution (issue #92).
+        Executes the deferred work via _execute_approved_action() — which for
+        a job-backed action only *starts* it — then notifies the requester and
+        deletes the stored request. Approving is idempotent: a repeat call is
+        a 404 rather than a second execution (issue #92).
     """
     admin_id, _ = get_current_user()
     data = request.get_json(silent=True) or {}
@@ -10689,7 +10943,12 @@ def api_approve_pending_action(action_id):
     if not action:
         return api_error('Pending action not found or already reviewed', 404)
 
-    result = _execute_approved_action(action)
+    done, result = _execute_approved_action(action)
+    if not done:
+        pending_action_manager.reopen(action_id)
+        return api_error(f'{result} The request is still waiting for approval.', 409)
+    pending_action_manager.finish_approval(action)
+    _discard_held_request(action_id)
     return api_success(executionResult=result)
 
 @app.route('/api/admin/pending-actions/<action_id>/reject', methods=['POST'])
@@ -10707,8 +10966,9 @@ def api_reject_pending_action(action_id):
         been reviewed. Guarded by 'panel.approvals.manage'.
 
     Side effects:
-        Marks the action rejected and notifies the requester. Nothing is
-        executed, and the row is kept for the audit view.
+        Marks the action rejected, notifies the requester and deletes the
+        stored request with its uploads. Nothing is executed, and the row is
+        kept for the audit view.
     """
     admin_id, _ = get_current_user()
     data = request.get_json(silent=True) or {}
@@ -10717,42 +10977,41 @@ def api_reject_pending_action(action_id):
     action = pending_action_manager.reject(action_id, admin_id, note)
     if not action:
         return api_error('Pending action not found or already reviewed', 404)
+    _discard_held_request(action_id)
     return api_success()
+
+
+_NOT_STORED = ('This was requested before the panel kept such requests. '
+               'Reject it and ask the user to send it again.')
 
 
 def _execute_approved_action(action):
     """
-    Replay a queued action once an admin has approved it.
-
-    The counterpart of check_action_policy(): where that queued the request
-    instead of running it, this dispatches on the stored action type and
-    performs the work, on behalf of the user who originally asked.
+    Run a queued action once an admin has approved it.
 
     Args:
-        action: A pending_actions row — 'id', 'actionType', 'payload' (the
-            dict recorded at queue time), 'userId' (the original requester,
-            not the approving admin) and optional 'targetId' (the server,
-            used when the payload has no 'serverId').
+        action: A pending_actions row as PendingActionManager returns it.
 
     Returns:
-        A small dict describing the outcome, stored as the action's result
-        and shown to the admin — {'jobId': ...} for work handed to the job
-        queue, an action-specific flag such as {'deleted': True}, {'error':
-        ...} for a failure, or {'note': ...} for the action types that cannot
-        be replayed. Never raises: exceptions are logged and returned as
-        {'error': str(e)}.
+        (done, result): done is False if nothing was carried out, and result
+        is then the reason as text; otherwise a small dict shown to the admin,
+        such as {'jobId': ...} for work handed to the job queue. Never raises.
+    """
+    if action['payload'].get('held'):
+        return _replay_held_request(action)
+    result = _execute_unheld_action(action)
+    if result.get('error') or result.get('success') is False:
+        return False, result.get('error') or result.get('message') or 'It could not be done.'
+    return True, result
 
-    Side effects:
-        Depends entirely on the action type. serverDelete and backupCreate
-        submit jobs and return immediately (the work has only started when
-        this returns); serverEdit updates the row, dropping the immutable
-        keys id/created/owner/serverPath; serverLifecycle starts, stops,
-        restarts or kills the server; backupDelete unlinks the archive after
-        re-checking that it resolves inside BACKUPS_DIR; modManagement
-        renames or deletes the file under the server's mods/plugins folder.
-        fileUpload, mod 'upload' and playerManagement are deliberately not
-        replayed — the uploaded bytes are gone and the player state may have
-        moved on, so those return a note asking for re-submission.
+
+def _execute_unheld_action(action):
+    """
+    Run an action queued by a version that did not store the request yet.
+
+    Works from the payload alone, on behalf of the user who asked. Uploads and
+    player changes cannot be done this way. Returns a small dict describing the
+    outcome, with 'error' set if it failed. Never raises.
     """
     action_type = action['actionType']
     payload = action['payload']
@@ -10809,7 +11068,7 @@ def _execute_approved_action(action):
             return {'deleted': True}
 
         if action_type == 'fileUpload':
-            return {'note': 'File uploads must be re-submitted after approval.'}
+            return {'error': _NOT_STORED}
 
         if action_type == 'modManagement':
             sid = payload.get('serverId', target_id)
@@ -10836,7 +11095,7 @@ def _execute_approved_action(action):
                     mod_path.unlink()
                     return {'deleted': True}
             elif act == 'upload':
-                return {'note': 'Mod uploads must be re-submitted after approval.'}
+                return {'error': _NOT_STORED}
             elif act == 'modrinth_install':
                 body, status = _modrinth_download(
                     sid, payload.get('url', ''), fname, mod_type, payload.get('sha512', ''))
@@ -10846,9 +11105,9 @@ def _execute_approved_action(action):
             return {'error': f'Mod action {act} could not be completed'}
 
         if action_type == 'playerManagement':
-            return {'note': 'Player management actions must be re-submitted after approval.'}
+            return {'error': _NOT_STORED}
 
-        return {'note': f'Action type {action_type} executed.'}
+        return {'error': f'Unknown action type: {action_type}'}
 
     except Exception as e:
         app.logger.error(f'Error executing approved action {action["id"]}: {e}')
@@ -11414,6 +11673,12 @@ def setup_bedrock_server(server_id):
             detail = ''
         return api_error(f'Port {port}{detail} is already in use by server: {owner}', 400)
 
+    if is_update:
+        held = _policy_gate(server_id, 'serverEdit', {'action': 'update Bedrock server'},
+                            'updated the Bedrock server of')
+        if held:
+            return held
+
     # The worker checks this again; asked here too so that the usual case is a
     # plain error instead of a failure in the progress feed.
     with exclusive_server_files(server_id, 'the Bedrock setup'):
@@ -11820,7 +12085,6 @@ def import_server():
 @app.route('/api/servers/<server_id>/import-world', methods=['POST'])
 @server_access_required
 @limiter.limit("5 per 15 minutes")
-@with_exclusive_server_files('a world import')
 def import_world(server_id):
     """
     Import a world ZIP into an existing server as its world folder, the one
@@ -11838,7 +12102,8 @@ def import_world(server_id):
         200 api_success(); 400 for a missing/non-zip file, a corrupt archive,
         a ZIP whose members fail containment validation, or one with no
         locatable world; 404 if the server does not exist; 409 if it is
-        running or another task holds it; 500 otherwise.
+        running or another task holds it; 500 otherwise. Subject to the
+        fileUpload policy.
 
     Side effects:
         **Destructive** — the existing world is replaced and there is no undo.
@@ -11863,6 +12128,19 @@ def import_world(server_id):
         world_dir = _world_directory(server_id)
     except ValueError as e:
         return api_error(str(e), 400)
+    if not _upload_is_zip(file):
+        return api_error('Invalid or corrupted ZIP file', 400)
+    held = _policy_gate(server_id, 'fileUpload',
+                        {'action': 'import world', 'filename': file.filename},
+                        f'imported the world "{file.filename}" into')
+    if held:
+        return held
+    return _import_world(server_id, file, server_config, world_dir)
+
+
+@with_exclusive_server_files('a world import')
+def _import_world(server_id, file, server_config, world_dir):
+    """Replace a stopped server's world with an uploaded ZIP; see import_world()."""
     server_path = Path(server_config['serverPath']).resolve()
     scratch = server_path / f'{RESTORE_STAGING_PREFIX}{uuid.uuid4().hex}'
     filename = secure_filename(file.filename)
@@ -11914,9 +12192,8 @@ def import_world(server_id):
 @app.route('/api/servers/<server_id>/upload-jar', methods=['POST'])
 @server_access_required
 @limiter.limit("10 per 15 minutes")
-@with_exclusive_server_files('a JAR upload')
 def upload_custom_jar(server_id):
-    """Upload a custom JAR file for a server"""
+    """Upload a custom JAR file for a server. Subject to the fileUpload policy."""
     if 'file' not in request.files:
         return api_error('No file uploaded', 400)
 
@@ -11930,7 +12207,20 @@ def upload_custom_jar(server_id):
 
     if server_config.get('category') == 'bedrock':
         return api_error('Bedrock servers do not use a JAR file', 400)
+    if not _upload_is_zip(file):
+        return api_error('Uploaded file is not a valid ZIP/JAR archive', 400)
 
+    held = _policy_gate(server_id, _file_policies(server_config['serverPath'], 'server.jar'),
+                        {'action': 'replace server JAR', 'filename': file.filename},
+                        f'uploaded the server JAR "{file.filename}" to')
+    if held:
+        return held
+    return _install_custom_jar(server_id, file, server_config)
+
+
+@with_exclusive_server_files('a JAR upload')
+def _install_custom_jar(server_id, file, server_config):
+    """Make an uploaded JAR a stopped server's server.jar."""
     # The panel always launches server.jar — update_server() pins the
     # executable to that name — so the upload has to land under it. Saving it
     # under its own name left the server with a JAR it never ran (issue #110).
@@ -12015,7 +12305,7 @@ def update_server(server_id):
     cfg = server_manager.get_server_config(server_id)
     server_name = cfg.get('name', server_id) if cfg else server_id
     result, status = check_action_policy(
-        'serverEdit', user, data, target_id=server_id,
+        'serverEdit', user, {**data, 'serverName': server_name}, target_id=server_id,
         execute_fn=do_update,
         description=f'{user.get("username","Unknown")} edited server "{server_name}".')
     return jsonify(result) if isinstance(result, dict) else result, status
@@ -12204,13 +12494,16 @@ def update_managed_conf(server_id):
     if not server_config:
         return api_error('Server not found', 404)
 
+    changes = {field: value for field, value in data.items()
+               if field in server_manager.MANAGED_CONF_REQUIRED_FIELDS or field == 'EULAAcceptedAt'}
+    held = _policy_gate(server_id, 'serverEdit', {'action': 'edit managed.conf', **changes},
+                        'edited managed.conf of')
+    if held:
+        return held
+
     server_dir = Path(server_config.get('serverPath', ''))
     managed_conf = server_manager._read_managed_conf(server_dir)
-
-    # Update provided fields
-    for field, value in data.items():
-        if field in server_manager.MANAGED_CONF_REQUIRED_FIELDS or field == 'EULAAcceptedAt':
-            managed_conf[field] = value
+    managed_conf.update(changes)
 
     server_manager._write_managed_conf(server_dir, managed_conf)
 
@@ -12262,6 +12555,13 @@ def save_canned_commands(server_id):
 
     conf_data = {'autoExecute': auto_execute, 'commands': commands}
     conf_path = server_path / 'canned_commands.conf'
+    held = _policy_gate(
+        server_id, 'serverEdit',
+        {'action': 'edit quick commands', 'autoExecute': auto_execute,
+         'commands': _preview('\n'.join(f'{c["cmdName"]}: {c["cmd"]}' for c in commands))},
+        'edited the quick commands of', replaces=conf_path)
+    if held:
+        return held
     try:
         conf_path.write_text(json.dumps(conf_data, indent=2), encoding='utf-8')
         return api_success()
@@ -12271,7 +12571,6 @@ def save_canned_commands(server_id):
 
 @app.route('/api/servers/<server_id>/change-version', methods=['POST'])
 @server_access_required
-@with_exclusive_server_files('a version change')
 def change_server_version(server_id):
     """Change the server version.
 
@@ -12282,6 +12581,8 @@ def change_server_version(server_id):
       Downgrades are allowed but include a warning in the response.
       Upgrades are capped at MC_LEGACY_MAX (1.21.11).
       Cannot cross to the modern era — create a new server instead.
+
+    Subject to the serverEdit policy.
     """
     data = request.get_json()
 
@@ -12322,6 +12623,24 @@ def change_server_version(server_id):
         return api_error(
             f'Legacy servers cannot be upgraded beyond {MC_LEGACY_MAX} within the legacy tier. '
             f'Select a modern (26.1+) version to migrate to the new world format.', 400)
+
+    held = _policy_gate(server_id, 'serverEdit',
+                        {'action': 'change version', 'from': current_version, 'to': new_version},
+                        f'changed the version from {current_version} to {new_version} on')
+    if held:
+        return held
+    return _apply_version_change(server_id, new_version, current_version)
+
+
+@with_exclusive_server_files('a version change')
+def _apply_version_change(server_id, new_version, current_version):
+    """Back up a stopped server, swap its server.jar and record the new version.
+    The caller has checked that the change is allowed."""
+    server_config = server_manager.get_server_config(server_id)
+    server_dir = Path(server_config['serverPath'])
+    managed_conf = server_manager._read_managed_conf(server_dir)
+    current_modern = mc_version_is_modern(current_version)
+    new_modern = mc_version_is_modern(new_version)
 
     # --- Determine warnings (informational only; these do NOT block the change) ---
     # world_conversion_warning: ONLY a Legacy -> Modern crossing triggers the one-way
@@ -12619,7 +12938,7 @@ def read_server_file(server_id):
 @app.route('/api/servers/<server_id>/files/write', methods=['POST'])
 @server_access_required
 def write_server_file(server_id):
-    """Write file content"""
+    """Write file content. Subject to the policies in _file_policies()."""
     data = request.get_json()
     file_path = data.get('path', '')
     content = data.get('content', '')
@@ -12629,6 +12948,11 @@ def write_server_file(server_id):
         return api_error('Access denied', 403)
 
     full_path = server_path / file_path
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': 'edit file', 'path': file_path, 'content': _preview(content)},
+                        f'edited "{file_path}" on', replaces=full_path)
+    if held:
+        return held
 
     try:
         full_path.write_text(content, encoding='utf-8')
@@ -12724,6 +13048,11 @@ def write_nbt_file(server_id):
         return api_error('Access denied', 403)
 
     full_path = server_path / file_path
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': 'edit NBT file', 'path': file_path},
+                        f'edited "{file_path}" on', replaces=full_path)
+    if held:
+        return held
 
     try:
         nbt_editor.compression = compression
@@ -12747,6 +13076,12 @@ def update_nbt_value(server_id):
         return api_error('Access denied', 403)
 
     full_path = server_path / file_path
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': 'change NBT value', 'path': file_path,
+                         'tag': _preview(tag_path, 500), 'value': _preview(new_value)},
+                        f'edited "{file_path}" on')
+    if held:
+        return held
 
     try:
         nbt_data = nbt_editor.read_file(full_path)
@@ -12771,6 +13106,12 @@ def add_nbt_tag(server_id):
         return api_error('Access denied', 403)
 
     full_path = server_path / file_path
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': 'add NBT tag', 'path': file_path,
+                         'parent': _preview(parent_path, 500), 'tag': _preview(new_tag)},
+                        f'edited "{file_path}" on')
+    if held:
+        return held
 
     try:
         nbt_data = nbt_editor.read_file(full_path)
@@ -12794,6 +13135,12 @@ def delete_nbt_tag(server_id):
         return api_error('Access denied', 403)
 
     full_path = server_path / file_path
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': 'delete NBT tag', 'path': file_path,
+                         'tag': _preview(tag_path, 500)},
+                        f'edited "{file_path}" on')
+    if held:
+        return held
 
     try:
         nbt_data = nbt_editor.read_file(full_path)
@@ -14586,7 +14933,16 @@ def get_whitelist_status(server_id):
 @app.route('/api/servers/<server_id>/players/whitelist-toggle', methods=['PATCH'])
 @server_access_required
 def toggle_whitelist_setting(server_id):
-    """Toggle the whitelist (Java) / allow-list (Bedrock) property in server.properties"""
+    """
+    Turn the whitelist (Java) / allow-list (Bedrock) in server.properties on or off.
+
+    JSON body: optional 'enabled', the wanted state. Without it the current
+    state is flipped, which for a request that waits for approval may no longer
+    be what the user saw.
+    """
+    wanted = (request.get_json(silent=True) or {}).get('enabled')
+    if wanted is not None and not isinstance(wanted, bool):
+        return api_error('enabled must be true or false', 400)
     key, command, legacy = _whitelist_property(server_id)
     server_path = server_manager.get_server_path(server_id)
     properties_path = server_path / 'server.properties'
@@ -14607,7 +14963,7 @@ def toggle_whitelist_setting(server_id):
                 if legacy and stripped.startswith(f'{legacy}='):
                     current = stripped.split('=', 1)[1].strip().lower() == 'true'
 
-            new_enabled = not current
+            new_enabled = not current if wanted is None else wanted
             new_line = f'{key}={"true" if new_enabled else "false"}\n'
             updated = []
             written = False
@@ -14639,7 +14995,7 @@ def toggle_whitelist_setting(server_id):
             return api_error(str(e), 500)
 
     return _run_player_action(
-        server_id, {'action': 'toggle_whitelist'}, do_toggle, 'switched the whitelist on or off')
+        server_id, {'action': 'toggle_whitelist', **({} if wanted is None else {'enabled': wanted})}, do_toggle, 'switched the whitelist on or off')
 
 @app.route('/api/servers/<server_id>/players/playerdata', methods=['GET'])
 @server_access_required
@@ -14725,7 +15081,7 @@ def get_playerdata(server_id):
 @app.route('/api/servers/<server_id>/files/create', methods=['POST'])
 @server_access_required
 def create_server_file(server_id):
-    """Create file or directory"""
+    """Create file or directory. Subject to the policies in _file_policies()."""
     data = request.get_json()
     file_path = data.get('path', '')
     file_type = data.get('type', 'file')
@@ -14735,6 +15091,12 @@ def create_server_file(server_id):
         return api_error('Access denied', 403)
 
     full_path = server_path / file_path
+    kind = 'folder' if file_type == 'directory' else 'file'
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': f'create {kind}', 'path': file_path},
+                        f'created the {kind} "{file_path}" on')
+    if held:
+        return held
 
     try:
         if file_type == 'directory':
@@ -14749,7 +15111,7 @@ def create_server_file(server_id):
 @app.route('/api/servers/<server_id>/files/delete', methods=['DELETE'])
 @server_access_required
 def delete_server_file(server_id):
-    """Delete file or directory"""
+    """Delete file or directory. Subject to the policies in _file_policies()."""
     data = request.get_json()
     file_path = data.get('path', '')
     server_path = server_manager.get_server_path(server_id)
@@ -14764,6 +15126,10 @@ def delete_server_file(server_id):
     # is_safe_path() accepts the directory itself, which an empty path means.
     if full_path.resolve() == server_path.resolve():
         return api_error('The server directory itself cannot be deleted here', 400)
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': 'delete', 'path': file_path}, f'deleted "{file_path}" from')
+    if held:
+        return held
 
     try:
         if full_path.is_dir() and not full_path.is_symlink():
@@ -14839,9 +15205,8 @@ def upload_server_file(server_id):
         200 {'success': True}; 403 if 'path' escapes the server directory;
         400 if no file was sent; 500 on a write error. Routed through
         check_action_policy(), so a non-admin under a require_approval
-        fileUpload policy gets the 202 {'pending': True, ...} shape — and
-        note the upload is NOT stored for later: an approved file upload
-        has to be re-submitted (see _execute_approved_action).
+        policy (see _file_policies) gets the 202 {'pending': True, ...} shape
+        and the upload is kept until an admin approves or rejects it.
 
     Side effects:
         Creates the destination directory if needed and writes the file,
@@ -14861,6 +15226,8 @@ def upload_server_file(server_id):
         return api_error('Access denied', 403)
 
     filename = secure_filename(file.filename)
+    if not filename:
+        return api_error('Invalid filename', 400)
     cfg = server_manager.get_server_config(server_id) or {}
     server_name = cfg.get('name', server_id)
 
@@ -14875,8 +15242,9 @@ def upload_server_file(server_id):
             return api_error(str(e), 500)
 
     result, status = check_action_policy(
-        'fileUpload', user,
-        {'serverId': server_id, 'filename': filename, 'path': target_path, 'serverName': server_name},
+        _file_policies(server_path, Path(target_path) / filename), user,
+        {'serverId': server_id, 'action': 'upload file', 'filename': filename,
+         'path': target_path or '/', 'serverName': server_name},
         target_id=server_id, execute_fn=do_upload,
         description=f'{user.get("username","Unknown")} uploaded "{filename}" to "{server_name}".')
     return jsonify(result) if isinstance(result, dict) else result, status
@@ -15040,8 +15408,8 @@ def upload_mod(server_id):
         unknown type, or a non-.jar name; 500 on a write error. Routed
         through check_action_policy(), so a non-admin under a
         require_approval modManagement policy gets the 202
-        {'pending': True, ...} shape — and the upload is NOT stored for
-        later: an approved mod upload has to be re-submitted.
+        {'pending': True, ...} shape and the upload is kept until an admin
+        approves or rejects it.
 
     Side effects:
         Creates mods/ or plugins/ if needed and writes the JAR there,
@@ -15067,6 +15435,8 @@ def upload_mod(server_id):
     filename = secure_filename(file.filename)
     if not filename.endswith('.jar'):  # ".jar" and "模组.jar" both reduce to "jar"
         return api_error('Invalid filename', 400)
+    if not _upload_is_zip(file):
+        return api_error('Uploaded file is not a valid ZIP/JAR archive', 400)
     cfg = server_manager.get_server_config(server_id) or {}
     server_name = cfg.get('name', server_id)
 
@@ -15714,8 +16084,7 @@ def modrinth_install(server_id):
     Subject to the modManagement policy like every other way of adding a mod:
     this route used to skip check_action_policy(), so under require_approval a
     user could not upload a mod but could install any mod from Modrinth
-    (issue #101). Unlike an upload, the request is fully described by its
-    payload, so an approved install is replayed by _execute_approved_action().
+    (issue #101).
     """
     if not _modrinth_enabled():
         return _modrinth_disabled_error()
@@ -16239,6 +16608,20 @@ def save_properties(server_id):
     if any(not key or '=' in key or key.startswith('#') for key in new_properties):
         return api_error('Invalid property name', 400)
 
+    # The form sends every property. Only what the user changed is held for
+    # approval, so that approving it later leaves everything else alone.
+    current = _properties_dict(server_path)
+    changes = {k: v for k, v in new_properties.items() if current.get(k) != v}
+    if changes:
+        held = _policy_gate(
+            server_id, 'serverEdit',
+            {'action': 'edit server.properties',
+             'changes': _preview('\n'.join(
+                 f'{k}=(hidden)' if 'password' in k else f'{k}={v}' for k, v in changes.items()))},
+            'edited the properties of', replay_json={'properties': changes})
+        if held:
+            return held
+
     # Check for duplicate port and write the file under a single lock so two
     # concurrent requests can't both pass the "port is free" check and then each
     # commit the same port to a different server (issue #11).
@@ -16382,6 +16765,14 @@ def upload_resourcepack(server_id):
     base_url = settings_manager.get_branding().get('baseUrl', '')
     if not base_url:
         return api_error('Base URL is not configured. Please set it in Settings > Branding.', 400)
+    if not _upload_is_zip(file):
+        return api_error('Uploaded file is not a valid ZIP/JAR archive', 400)
+
+    held = _policy_gate(server_id, 'fileUpload',
+                        {'action': 'upload resource pack', 'filename': file.filename},
+                        'uploaded a resource pack to')
+    if held:
+        return held
 
     try:
         # Save the file
@@ -16459,6 +16850,10 @@ def delete_resourcepack(server_id):
 
     if not resourcepack_path.exists():
         return api_error('No resource pack found', 404)
+    held = _policy_gate(server_id, 'fileUpload', {'action': 'delete resource pack'},
+                        'deleted the resource pack of')
+    if held:
+        return held
 
     try:
         resourcepack_path.unlink()
@@ -16687,12 +17082,18 @@ def restore_backup(server_id):
     extracts the backup, then restarts the server if it was running.
     Returns 202 immediately; result is pushed via socket events:
       restore_completed / restore_failed
+    Subject to the backupRestore policy.
     """
     data = request.get_json(silent=True) or {}
     backup_name = data.get('name', '')
     _path, error = _backup_or_error(server_id, backup_name)
     if error:
         return error
+
+    held = _policy_gate(server_id, 'backupRestore', {'action': 'restore', 'backupName': backup_name},
+                        f'restored the backup "{backup_name}" on')
+    if held:
+        return held
 
     cfg = server_manager.get_server_config(server_id) or {}
     server_name = cfg.get('name', server_id)
@@ -16719,6 +17120,13 @@ def import_backup(server_id):
     filename = secure_filename(f.filename)
     if not filename.lower().endswith('.zip'):
         return api_error('Only .zip files are supported', 400)
+    if not _upload_is_zip(f):
+        return api_error('Uploaded file is not a valid ZIP archive', 400)
+
+    held = _policy_gate(server_id, 'fileUpload', {'action': 'import backup', 'filename': filename},
+                        f'imported the backup "{filename}" to')
+    if held:
+        return held
 
     backup_dir = BACKUPS_DIR / server_id
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -16769,6 +17177,14 @@ def set_backup_schedule(server_id):
     server_config = server_manager.get_server_config(server_id)
     if not server_config:
         return api_error('Server not found', 404)
+
+    held = _policy_gate(server_id, 'backupCreate',
+                        {'action': 'schedule backups',
+                         **{k: data[k] for k in ('enabled', 'type', 'hour', 'minute', 'dayOfWeek', 'cron')
+                            if k in data}},
+                        'set the backup schedule of')
+    if held:
+        return held
 
     try:
         schedule = backup_scheduler.set_schedule(server_id, {
@@ -16937,9 +17353,7 @@ def restore_rollback_point(server_id, point_id):
     Queued as a 'rollback' job: the same destructive restore as
     /backups/restore (the server directory is emptied and replaced with the
     archive's contents), plus a re-sync of the version metadata afterwards.
-    Guarded by @server_access_required alone, matching /backups/restore —
-    there is no restore policy in settings_manager to consult, and adding one
-    here only would gate the rollback path while leaving plain restore open.
+    Subject to the backupRestore policy, like /backups/restore.
     """
     user_id, _user = get_current_user()
 
@@ -16953,6 +17367,11 @@ def restore_rollback_point(server_id, point_id):
         return api_error(
             f"The backup for this rollback point is no longer on disk "
             f"({point['backupName']}). It may have been pruned by backup retention.", 410)
+    held = _policy_gate(server_id, 'backupRestore',
+                        {'action': 'roll back', 'point': point['label'], 'backupName': point['backupName']},
+                        f'rolled back to "{point["label"]}" on')
+    if held:
+        return held
 
     config = server_manager.get_server_config(server_id)
     server_name = config.get('name', server_id) if config else server_id
@@ -17375,6 +17794,18 @@ def _validate_task(data, existing=None):
     return task
 
 
+def _task_gate(server_id, task):
+    """Policy check for a scheduled task. One that starts, stops or restarts
+    the server falls under serverLifecycle, like the buttons that do so; a
+    console command is as free as the console itself."""
+    if task['action'] == 'COMMAND':
+        return None
+    return _policy_gate(server_id, 'serverLifecycle',
+                        {'action': f'schedule {task["action"]}', 'taskName': task['name'],
+                         'interval': task.get('interval', '')},
+                        f'scheduled a {task["action"]} task on')
+
+
 @app.route('/api/servers/<server_id>/tasks', methods=['GET'])
 @server_access_required
 def get_server_tasks(server_id):
@@ -17394,7 +17825,11 @@ def create_server_task(server_id):
         return api_error('Server not found', 404)
 
     try:
-        task = task_scheduler.create_task(server_id, _validate_task(data))
+        fields = _validate_task(data)
+        held = _task_gate(server_id, fields)
+        if held:
+            return held
+        task = task_scheduler.create_task(server_id, fields)
     except ValueError as e:
         return api_error(str(e), 400)
 
@@ -17419,7 +17854,11 @@ def update_server_task(server_id, task_id):
         return api_error('Task not found', 404)
 
     try:
-        task = task_scheduler.update_task(server_id, task_id, _validate_task(data, existing))
+        fields = _validate_task(data, existing)
+        held = _task_gate(server_id, {**existing, **fields})
+        if held:
+            return held
+        task = task_scheduler.update_task(server_id, task_id, fields)
     except ValueError as e:
         return api_error(str(e), 400)
 
