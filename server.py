@@ -10685,12 +10685,13 @@ def _execute_approved_action(action):
 
         if action_type == 'backupDelete':
             sid = payload.get('serverId', target_id)
-            backup_name = payload.get('backupName', '')
-            backup_path = (BACKUPS_DIR / sid / backup_name).resolve()
-            if str(backup_path).startswith(str(BACKUPS_DIR.resolve())) and backup_path.exists():
-                backup_path.unlink()
-                return {'deleted': True}
-            return {'error': 'Backup not found or invalid path'}
+            if payload.get('expired'):
+                return {'deleted': backup_scheduler._cleanup_old_backups(sid)}
+            backup_path = _find_backup(sid, payload.get('backupName', ''))
+            if not backup_path:
+                return {'error': 'Backup not found or invalid path'}
+            _delete_backup_file(backup_path)
+            return {'deleted': True}
 
         if action_type == 'fileUpload':
             return {'note': 'File uploads must be re-submitted after approval.'}
@@ -12759,6 +12760,23 @@ def _safe_message_target(target):
     return None
 
 
+def _run_player_action(server_id, payload, execute_fn, description):
+    """Run a player-management change under the playerManagement policy.
+
+    payload describes the change for an approver; description completes
+    "<username> … on <server>".
+    """
+    _, user = get_current_user()
+    cfg = server_manager.get_server_config(server_id) or {}
+    server_name = cfg.get('name', server_id)
+    result, status = check_action_policy(
+        'playerManagement', user,
+        {'serverId': server_id, 'serverName': server_name, **payload},
+        target_id=server_id, execute_fn=execute_fn,
+        description=f'{user.get("username", "Unknown")} {description} on "{server_name}".')
+    return jsonify(result) if isinstance(result, dict) else result, status
+
+
 def _name_from_json_by_uuid(server_path, filename, uuid):
     """Resolve a player's name from a Minecraft list file (ops/whitelist/banned) by uuid."""
     f = server_path / filename
@@ -13209,38 +13227,43 @@ def ban_ip(server_id):
     server_path = server_manager.get_server_path(server_id)
     banned_ips_file = server_path / 'banned-ips.json'
 
-    # Running server: ban-ip live via console (kicks matching players and lets the
-    # server persist banned-ips.json itself; a file edit wouldn't apply until restart).
-    inst = _running_instance(server_id)
-    if inst:
-        cmd = f'ban-ip {ip_address} {_safe_console_text(reason)}'.strip()
-        inst.send_command(cmd)
-        return jsonify({'success': True, 'message': f'{ip_address} has been banned (applied live)'})
+    def do_ban():
+        # Running server: ban-ip live via console (kicks matching players and lets the
+        # server persist banned-ips.json itself; a file edit wouldn't apply until restart).
+        inst = _running_instance(server_id)
+        if inst:
+            cmd = f'ban-ip {ip_address} {_safe_console_text(reason)}'.strip()
+            inst.send_command(cmd)
+            return jsonify({'success': True, 'message': f'{ip_address} has been banned (applied live)'}), 200
 
-    try:
-        banned_ips = []
-        if banned_ips_file.exists():
-            with open(banned_ips_file, 'r') as f:
-                banned_ips = json.load(f)
+        try:
+            banned_ips = []
+            if banned_ips_file.exists():
+                with open(banned_ips_file, 'r') as f:
+                    banned_ips = json.load(f)
 
-        for entry in banned_ips:
-            if entry.get('ip') == ip_address:
-                return api_error(f'{ip_address} is already banned', 400)
+            for entry in banned_ips:
+                if entry.get('ip') == ip_address:
+                    return api_error(f'{ip_address} is already banned', 400)
 
-        banned_ips.append({
-            'ip': ip_address,
-            'created': datetime.now().strftime('%Y-%m-%d %H:%M:%S +0000'),
-            'source': 'MServer',
-            'expires': expires,
-            'reason': reason
-        })
+            banned_ips.append({
+                'ip': ip_address,
+                'created': datetime.now().strftime('%Y-%m-%d %H:%M:%S +0000'),
+                'source': 'MServer',
+                'expires': expires,
+                'reason': reason
+            })
 
-        with open(banned_ips_file, 'w') as f:
-            json.dump(banned_ips, f, indent=2)
+            with open(banned_ips_file, 'w') as f:
+                json.dump(banned_ips, f, indent=2)
 
-        return jsonify({'success': True, 'message': f'{ip_address} has been banned'})
-    except Exception as e:
-        return api_error(str(e), 500)
+            return jsonify({'success': True, 'message': f'{ip_address} has been banned'}), 200
+        except Exception as e:
+            return api_error(str(e), 500)
+
+    return _run_player_action(
+        server_id, {'action': 'ban_ip', 'ip': ip_address, 'reason': reason}, do_ban,
+        f'banned the IP address {ip_address}')
 
 @app.route('/api/servers/<server_id>/players/banned-ips/<path:ip_address>', methods=['DELETE'])
 @server_access_required
@@ -13252,31 +13275,36 @@ def unban_ip(server_id, ip_address):
     server_path = server_manager.get_server_path(server_id)
     banned_ips_file = server_path / 'banned-ips.json'
 
-    # Running server: pardon-ip live via console (server persists banned-ips.json itself).
-    inst = _running_instance(server_id)
-    if inst and re.match(r'^[\d\.\:a-fA-F\*]+$', ip_address or ''):
-        inst.send_command(f'pardon-ip {ip_address}')
-        return jsonify({'success': True, 'message': f'{ip_address} has been unbanned (applied live)'})
+    def do_unban():
+        # Running server: pardon-ip live via console (server persists banned-ips.json itself).
+        inst = _running_instance(server_id)
+        if inst and re.match(r'^[\d\.\:a-fA-F\*]+$', ip_address or ''):
+            inst.send_command(f'pardon-ip {ip_address}')
+            return jsonify({'success': True, 'message': f'{ip_address} has been unbanned (applied live)'}), 200
 
-    try:
-        if not banned_ips_file.exists():
-            return api_error('Banned IPs file not found', 404)
+        try:
+            if not banned_ips_file.exists():
+                return api_error('Banned IPs file not found', 404)
 
-        with open(banned_ips_file, 'r') as f:
-            banned_ips = json.load(f)
+            with open(banned_ips_file, 'r') as f:
+                banned_ips = json.load(f)
 
-        original_len = len(banned_ips)
-        banned_ips = [e for e in banned_ips if e.get('ip') != ip_address]
+            original_len = len(banned_ips)
+            banned_ips = [e for e in banned_ips if e.get('ip') != ip_address]
 
-        if len(banned_ips) == original_len:
-            return api_error('IP not found in ban list', 404)
+            if len(banned_ips) == original_len:
+                return api_error('IP not found in ban list', 404)
 
-        with open(banned_ips_file, 'w') as f:
-            json.dump(banned_ips, f, indent=2)
+            with open(banned_ips_file, 'w') as f:
+                json.dump(banned_ips, f, indent=2)
 
-        return jsonify({'success': True, 'message': f'{ip_address} has been unbanned'})
-    except Exception as e:
-        return api_error(str(e), 500)
+            return jsonify({'success': True, 'message': f'{ip_address} has been unbanned'}), 200
+        except Exception as e:
+            return api_error(str(e), 500)
+
+    return _run_player_action(
+        server_id, {'action': 'unban_ip', 'ip': ip_address}, do_unban,
+        f'unbanned the IP address {ip_address}')
 
 @app.route('/api/servers/<server_id>/players/message', methods=['POST'])
 @server_access_required
@@ -13661,34 +13689,42 @@ def update_operator(server_id, uuid):
         if permission not in BEDROCK_PERMISSIONS:
             return api_error(f'Permission must be one of: {", ".join(BEDROCK_PERMISSIONS)}', 400)
         label = _bedrock_permission_label(server_path, xuid)
-        return _bedrock_apply_permission(server_id, server_path, xuid, permission, label)
+        return _run_player_action(
+            server_id, {'action': 'update_op', 'xuid': xuid, 'permission': permission},
+            lambda: _bedrock_apply_permission(server_id, server_path, xuid, permission, label),
+            f'set "{label}" to {permission}')
 
-    ops_file = server_path / 'ops.json'
+    def do_update():
+        ops_file = server_path / 'ops.json'
 
-    try:
-        if not ops_file.exists():
-            return api_error('Ops file not found', 404)
+        try:
+            if not ops_file.exists():
+                return api_error('Ops file not found', 404)
 
-        with open(ops_file, 'r') as f:
-            ops = json.load(f)
+            with open(ops_file, 'r') as f:
+                ops = json.load(f)
 
-        found = False
-        for op in ops:
-            if op.get('uuid') == uuid:
-                op['level'] = int(level)
-                op['bypassesPlayerLimit'] = bool(bypass_limit)
-                found = True
-                break
+            found = False
+            for op in ops:
+                if op.get('uuid') == uuid:
+                    op['level'] = int(level)
+                    op['bypassesPlayerLimit'] = bool(bypass_limit)
+                    found = True
+                    break
 
-        if not found:
-            return api_error('Operator not found', 404)
+            if not found:
+                return api_error('Operator not found', 404)
 
-        with open(ops_file, 'w') as f:
-            json.dump(ops, f, indent=2)
+            with open(ops_file, 'w') as f:
+                json.dump(ops, f, indent=2)
 
-        return jsonify({'success': True, 'message': 'Operator updated'})
-    except Exception as e:
-        return api_error(str(e), 500)
+            return jsonify({'success': True, 'message': 'Operator updated'}), 200
+        except Exception as e:
+            return api_error(str(e), 500)
+
+    return _run_player_action(
+        server_id, {'action': 'update_op', 'uuid': uuid, 'level': level}, do_update,
+        'changed an operator')
 
 @app.route('/api/servers/<server_id>/players/ops/<uuid>', methods=['DELETE'])
 @server_access_required
@@ -14416,49 +14452,54 @@ def toggle_whitelist_setting(server_id):
     properties_path = server_path / 'server.properties'
     if not properties_path.exists():
         return api_error('server.properties not found', 404)
-    try:
-        with open(properties_path, 'r', encoding='utf-8') as f:
-            lines = f.readlines()
 
-        current = False
-        for line in lines:
-            stripped = line.strip()
-            if stripped.startswith(f'{key}='):
-                current = stripped.split('=', 1)[1].strip().lower() == 'true'
-                break
-            if legacy and stripped.startswith(f'{legacy}='):
-                current = stripped.split('=', 1)[1].strip().lower() == 'true'
+    def do_toggle():
+        try:
+            with open(properties_path, 'r', encoding='utf-8') as f:
+                lines = f.readlines()
 
-        new_enabled = not current
-        new_line = f'{key}={"true" if new_enabled else "false"}\n'
-        updated = []
-        written = False
-        for line in lines:
-            stripped = line.strip()
-            # A legacy Bedrock 'white-list' line is rewritten under the current key so
-            # the two can never disagree, and an absent key is appended rather than
-            # silently dropped.
-            if stripped.startswith(f'{key}=') or (legacy and stripped.startswith(f'{legacy}=')):
-                if not written:
-                    updated.append(new_line)
-                    written = True
-                continue
-            updated.append(line)
-        if not written:
-            if updated and not updated[-1].endswith('\n'):
-                updated[-1] += '\n'
-            updated.append(new_line)
+            current = False
+            for line in lines:
+                stripped = line.strip()
+                if stripped.startswith(f'{key}='):
+                    current = stripped.split('=', 1)[1].strip().lower() == 'true'
+                    break
+                if legacy and stripped.startswith(f'{legacy}='):
+                    current = stripped.split('=', 1)[1].strip().lower() == 'true'
 
-        with open(properties_path, 'w', encoding='utf-8') as f:
-            f.writelines(updated)
-        # server.properties isn't re-read by a running server, so also toggle
-        # enforcement live. (The file edit above keeps it persistent across restarts.)
-        inst = _running_instance(server_id)
-        if inst:
-            inst.send_command(f'{command} on' if new_enabled else f'{command} off')
-        return api_success({'enabled': new_enabled, 'property': key})
-    except Exception as e:
-        return api_error(str(e), 500)
+            new_enabled = not current
+            new_line = f'{key}={"true" if new_enabled else "false"}\n'
+            updated = []
+            written = False
+            for line in lines:
+                stripped = line.strip()
+                # A legacy Bedrock 'white-list' line is rewritten under the current key so
+                # the two can never disagree, and an absent key is appended rather than
+                # silently dropped.
+                if stripped.startswith(f'{key}=') or (legacy and stripped.startswith(f'{legacy}=')):
+                    if not written:
+                        updated.append(new_line)
+                        written = True
+                    continue
+                updated.append(line)
+            if not written:
+                if updated and not updated[-1].endswith('\n'):
+                    updated[-1] += '\n'
+                updated.append(new_line)
+
+            with open(properties_path, 'w', encoding='utf-8') as f:
+                f.writelines(updated)
+            # server.properties isn't re-read by a running server, so also toggle
+            # enforcement live. (The file edit above keeps it persistent across restarts.)
+            inst = _running_instance(server_id)
+            if inst:
+                inst.send_command(f'{command} on' if new_enabled else f'{command} off')
+            return api_success({'enabled': new_enabled, 'property': key})
+        except Exception as e:
+            return api_error(str(e), 500)
+
+    return _run_player_action(
+        server_id, {'action': 'toggle_whitelist'}, do_toggle, 'switched the whitelist on or off')
 
 @app.route('/api/servers/<server_id>/players/playerdata', methods=['GET'])
 @server_access_required
@@ -16287,6 +16328,33 @@ def delete_resourcepack(server_id):
 
 # ==================== Backup API ====================
 
+def _find_backup(server_id, name):
+    """Path of one of this server's backups, or None.
+
+    Checked for containment, not spelling: the list shows every .zip in the
+    folder, and comparing against secure_filename() left the ones copied in by
+    hand ("My backup (1).zip") impossible to restore, download or delete.
+    """
+    if not isinstance(name, str) or not name or '/' in name or '\\' in name or '\x00' in name:
+        return None
+    path = BACKUPS_DIR / server_id / name
+    if path.suffix.lower() != '.zip' or path.is_symlink() or not path.is_file():
+        return None
+    return path
+
+
+def _backup_or_error(server_id, name):
+    """(path, None) for an existing backup, else (None, error response)."""
+    path = _find_backup(server_id, name)
+    return (path, None) if path else (None, api_error('Backup not found', 404))
+
+
+def _delete_backup_file(path):
+    """Remove an archive and its checksum file."""
+    path.unlink()
+    path.with_suffix('.sha256').unlink(missing_ok=True)
+
+
 @app.route('/api/servers/<server_id>/backups', methods=['GET'])
 @server_access_required
 def list_backups(server_id):
@@ -16334,10 +16402,13 @@ def create_backup(server_id):
         return api_error('Server path not found', 400)
 
     data = request.get_json(silent=True) or {}
-    compression_level = max(0, min(9, int(data.get('compressionLevel', 6))))
+    try:
+        compression_level = _int_in_range(data.get('compressionLevel', 6), 0, 9, 'Compression level')
+    except ValueError as e:
+        return api_error(str(e), 400)
     backup_type = str(data.get('backupType', 'manual'))
 
-    custom_name = data.get('customName', '').strip()
+    custom_name = str(data.get('customName') or '').strip()
     if custom_name:
         custom_name = secure_filename(custom_name)
         if not custom_name:
@@ -16371,25 +16442,9 @@ def create_backup(server_id):
 @server_access_required
 def download_backup(server_id):
     """Download a backup"""
-    backup_name = request.args.get('name', '')
-
-    # Security: sanitize filename and prevent path traversal
-    backup_name = secure_filename(backup_name)
-    if not backup_name or '..' in backup_name or '/' in backup_name:
-        return api_error('Invalid backup name', 400)
-
-    backup_path = BACKUPS_DIR / server_id / backup_name
-
-    # Additional security check: ensure path is within backups directory
-    try:
-        backup_path = backup_path.resolve()
-        if not str(backup_path).startswith(str(BACKUPS_DIR.resolve())):
-            return api_error('Invalid backup path', 400)
-    except Exception:
-        return api_error('Invalid backup path', 400)
-
-    if not backup_path.exists():
-        return api_error('Backup not found', 404)
+    backup_path, error = _backup_or_error(server_id, request.args.get('name', ''))
+    if error:
+        return error
 
     return send_file(backup_path, as_attachment=True)
 
@@ -16398,31 +16453,18 @@ def download_backup(server_id):
 def delete_backup(server_id):
     """Delete a backup"""
     user_id, user = get_current_user()
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     backup_name = data.get('name', '')
-
-    backup_name = secure_filename(backup_name)
-    if not backup_name or '..' in backup_name or '/' in backup_name:
-        return api_error('Invalid backup name', 400)
-
-    backup_path = BACKUPS_DIR / server_id / backup_name
-
-    try:
-        backup_path = backup_path.resolve()
-        if not str(backup_path).startswith(str(BACKUPS_DIR.resolve())):
-            return api_error('Invalid backup path', 400)
-    except Exception:
-        return api_error('Invalid backup path', 400)
-
-    if not backup_path.exists():
-        return api_error('Backup not found', 404)
+    backup_path, error = _backup_or_error(server_id, backup_name)
+    if error:
+        return error
 
     cfg = server_manager.get_server_config(server_id) or {}
     server_name = cfg.get('name', server_id)
 
     def do_delete():
         try:
-            backup_path.unlink()
+            _delete_backup_file(backup_path)
             return jsonify({'success': True}), 200
         except Exception as e:
             return api_error(str(e), 500)
@@ -16442,36 +16484,29 @@ def rename_backup(server_id):
 
     Args:
         server_id: Target server (path param).
-        JSON body: 'oldName' and 'newName'. Both are passed through
-            secure_filename(); '.zip' is appended to newName if absent.
+        JSON body: 'oldName' and 'newName'. newName is passed through
+            secure_filename() and given '.zip' if absent.
 
     Returns:
-        200 {'success': True, 'newName': ...}; 400 for an empty name or a
-        path that resolves outside the server's backup directory; 404 if the
-        source archive is missing; 409 if the target name is taken; 500 on a
+        200 {'success': True, 'newName': ...}; 400 for an empty new name; 404
+        if there is no such backup; 409 if the target name is taken; 500 on a
         filesystem error.
 
     Side effects:
         Renames the archive in place and, when one exists, its companion
         .sha256 file — so verification keeps working after the rename.
-        Nothing in the DB refers to backups by name, so no row is touched.
+        Rollback points made from the archive are pointed at the new name.
     """
-    data = request.get_json()
-    old_name = secure_filename(data.get('oldName', ''))
-    new_name = secure_filename(data.get('newName', ''))
-    if not old_name or not new_name:
+    data = request.get_json(silent=True) or {}
+    old_path, error = _backup_or_error(server_id, data.get('oldName', ''))
+    if error:
+        return error
+    new_name = secure_filename(str(data.get('newName') or ''))
+    if not new_name:
         return api_error('Invalid backup name', 400)
     if not new_name.lower().endswith('.zip'):
         new_name += '.zip'
-
-    backup_dir = (BACKUPS_DIR / server_id).resolve()
-    old_path = (BACKUPS_DIR / server_id / old_name).resolve()
-    new_path = (BACKUPS_DIR / server_id / new_name).resolve()
-
-    if not str(old_path).startswith(str(backup_dir)) or not str(new_path).startswith(str(backup_dir)):
-        return api_error('Invalid backup path', 400)
-    if not old_path.exists():
-        return api_error('Backup not found', 404)
+    new_path = old_path.with_name(new_name)
     if new_path.exists():
         return api_error('A backup with that name already exists', 409)
 
@@ -16480,6 +16515,11 @@ def rename_backup(server_id):
         checksum_old = old_path.with_suffix('.sha256')
         if checksum_old.exists():
             checksum_old.rename(new_path.with_suffix('.sha256'))
+        # A rollback point finds its archive by name.
+        conn = get_db()
+        conn.execute('UPDATE rollback_points SET backup_name=? WHERE server_id=? AND backup_name=?',
+                     (new_name, server_id, old_path.name))
+        conn.commit()
         return jsonify({'success': True, 'newName': new_name})
     except Exception as e:
         return api_error(str(e), 500)
@@ -16492,26 +16532,11 @@ def restore_backup(server_id):
     Returns 202 immediately; result is pushed via socket events:
       restore_completed / restore_failed
     """
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     backup_name = data.get('name', '')
-
-    # Security: sanitize filename and prevent path traversal
-    backup_name = secure_filename(backup_name)
-    if not backup_name or '..' in backup_name or '/' in backup_name:
-        return api_error('Invalid backup name', 400)
-
-    backup_path = BACKUPS_DIR / server_id / backup_name
-
-    # Additional security check: ensure path is within backups directory
-    try:
-        backup_path = backup_path.resolve()
-        if not str(backup_path).startswith(str(BACKUPS_DIR.resolve())):
-            return api_error('Invalid backup path', 400)
-    except Exception:
-        return api_error('Invalid backup path', 400)
-
-    if not backup_path.exists():
-        return api_error('Backup not found', 404)
+    _path, error = _backup_or_error(server_id, backup_name)
+    if error:
+        return error
 
     cfg = server_manager.get_server_config(server_id) or {}
     server_name = cfg.get('name', server_id)
@@ -16621,8 +16646,20 @@ def delete_expired_backups_for_server(server_id):
     max_backups = settings_manager.get_app_settings().get('globalMaxBackups', 0)
     if max_backups <= 0:
         return api_error('No backup retention limit is configured. Set "Hold X Backups" in Game Server Settings first.', 400)
-    deleted = backup_scheduler._cleanup_old_backups(server_id, max_backups)
-    return jsonify({'success': True, 'deleted': deleted})
+    _, user = get_current_user()
+    cfg = server_manager.get_server_config(server_id) or {}
+    server_name = cfg.get('name', server_id)
+
+    def do_delete():
+        deleted = backup_scheduler._cleanup_old_backups(server_id, max_backups)
+        return jsonify({'success': True, 'deleted': deleted}), 200
+
+    result, status = check_action_policy(
+        'backupDelete', user,
+        {'serverId': server_id, 'expired': True, 'serverName': server_name},
+        target_id=server_id, execute_fn=do_delete,
+        description=f'{user.get("username","Unknown")} deleted the expired backups of "{server_name}".')
+    return jsonify(result) if isinstance(result, dict) else result, status
 
 @app.route('/api/backups/delete-expired', methods=['POST'])
 @permission_required('panel.settings.manage')
@@ -16648,23 +16685,11 @@ def get_backup_history(server_id):
 @server_access_required
 def verify_backup(server_id):
     """Verify a backup file's integrity and compute its checksum"""
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     backup_name = data.get('name', '')
-
-    backup_name = secure_filename(backup_name)
-    if not backup_name or '..' in backup_name or '/' in backup_name:
-        return api_error('Invalid backup name', 400)
-
-    backup_path = BACKUPS_DIR / server_id / backup_name
-    try:
-        backup_path = backup_path.resolve()
-        if not str(backup_path).startswith(str(BACKUPS_DIR.resolve())):
-            return api_error('Invalid backup path', 400)
-    except Exception:
-        return api_error('Invalid backup path', 400)
-
-    if not backup_path.exists():
-        return api_error('Backup not found', 404)
+    backup_path, error = _backup_or_error(server_id, backup_name)
+    if error:
+        return error
 
     ok, checksum, error = verify_backup_file(backup_path)
 
