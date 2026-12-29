@@ -3033,6 +3033,9 @@ class GroupManager:
             if group_id == 'builtin-admin':
                 permissions = list(set(permissions) | {'*'})
             valid_perms = [p for p in permissions if p in self.ALL_PERMISSIONS or p.endswith('.*') or p == '*']
+            if '*' not in valid_perms and self._leaves_no_admin(group_id):
+                conn.rollback()
+                return False, 'This would leave the panel without an administrator'
             conn.execute('UPDATE groups SET permissions=? WHERE id=?',
                          (json.dumps(valid_perms), group_id))
         if is_default is not None and is_default:
@@ -3070,6 +3073,8 @@ class GroupManager:
         default_id = self.get_default_group_id()
         if default_id == group_id:
             return False, 'Cannot delete the default group'
+        if self._leaves_no_admin(group_id):
+            return False, 'This would leave the panel without an administrator'
         conn.execute('UPDATE users SET group_id=? WHERE group_id=?',
                      (default_id, group_id))
         conn.execute('DELETE FROM groups WHERE id=?', (group_id,))
@@ -3087,6 +3092,21 @@ class GroupManager:
             if g.get('isDefault'):
                 return gid
         return 'builtin-user'
+
+    def get_admin_group_ids(self):
+        """Ids of every group holding '*': the built-in one and any an
+        administrator made."""
+        self._ensure_cache()
+        return [gid for gid in self._cache if self.is_admin_group(gid)]
+
+    def _leaves_no_admin(self, group_id):
+        """True if this admin group's members are the only usable admins, so
+        that demoting or deleting it would lock everyone out."""
+        others = [gid for gid in self.get_admin_group_ids() if gid != group_id]
+        marks = ','.join('?' * len(others))
+        return self.is_admin_group(group_id) and not get_db().execute(
+            f'SELECT 1 FROM users WHERE group_id IN ({marks}) AND account_disabled=0 '
+            'AND approved=1 AND is_anti_lockout=0', others).fetchone()
 
     def get_admin_group_id(self):
         """Id of the built-in admin group. Fixed, not looked up."""
@@ -3343,19 +3363,34 @@ class UserManager:
 
     def needs_setup(self):
         """True on a clean install: no real (non-anti-lockout) admin has ever been
-        created. Used to gate the first-run setup flow. Note this is False during a
-        lockout (real admins exist but are disabled) — that case uses the hidden
-        admin for recovery, NOT the unauthenticated setup endpoint."""
-        return self._count_real_admins() == 0
+        created. Used to gate the first-run setup flow, which is open to anyone
+        who can reach the panel — so once an admin has existed it stays False,
+        even if every admin is later disabled or deleted. Those cases use the
+        hidden admin for recovery."""
+        if self._count_real_admins() > 0:
+            self._mark_setup_complete()
+            return False
+        return not self._setup_was_completed()
 
-    def _count_real_admins(self):
-        """Count admin-group accounts that are not the hidden anti-lockout account, in any
-        state (enabled or disabled, approved or not)."""
-        row = get_db().execute(
-            "SELECT COUNT(*) FROM users WHERE group_id=? AND is_anti_lockout=0",
-            (group_manager.get_admin_group_id(),)
-        ).fetchone()
-        return row[0]
+    def _setup_was_completed(self):
+        return get_db().execute(
+            "SELECT 1 FROM db_meta WHERE key='setup_completed'").fetchone() is not None
+
+    def _mark_setup_complete(self):
+        if not self._setup_was_completed():
+            conn = get_db()
+            conn.execute("INSERT OR REPLACE INTO db_meta (key, value) VALUES ('setup_completed', '1')")
+            conn.commit()
+
+    def _count_real_admins(self, usable_only=False):
+        """Count members of any admin group other than the hidden anti-lockout
+        account, in any state or only those able to log in."""
+        groups = group_manager.get_admin_group_ids()
+        marks = ','.join('?' * len(groups))
+        usable = ' AND account_disabled=0 AND approved=1' if usable_only else ''
+        return get_db().execute(
+            f'SELECT COUNT(*) FROM users WHERE group_id IN ({marks}) AND is_anti_lockout=0{usable}',
+            groups).fetchone()[0]
 
     def _get_anti_lockout_id(self):
         row = get_db().execute('SELECT id FROM users WHERE is_anti_lockout=1').fetchone()
@@ -3501,7 +3536,7 @@ class UserManager:
             notification_manager.notify_admins(
                 'approval_request', 'User registration — approval needed',
                 f'{username} has registered and is awaiting approval.',
-                link='/settings#approvals',
+                link='/settings.html#approvals',
                 ref_type='user', ref_id=user_id)
 
         if require_approval:
@@ -3658,12 +3693,7 @@ class UserManager:
 
     def _has_active_admin(self):
         """Return True if at least one non-disabled, approved, non-anti-lockout admin exists."""
-        row = get_db().execute(
-            '''SELECT COUNT(*) FROM users
-               WHERE group_id=? AND account_disabled=0 AND approved=1 AND is_anti_lockout=0''',
-            (group_manager.get_admin_group_id(),)
-        ).fetchone()
-        return row[0] > 0
+        return self._count_real_admins(usable_only=True) > 0
 
     def _check_anti_lockout(self):
         """If no real admin can currently log in, activate the hidden admin.
@@ -3967,6 +3997,11 @@ admin account has been ENABLED:
                 self._last_totp_step[user_id] = matched_step
         return True
 
+    def is_login_blocked(self, user_id):
+        """True if the account is locked or disabled right now, or is gone."""
+        row = get_db().execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
+        return row is None or self._is_locked(row)
+
     def record_mfa_failure(self, user_id):
         """Count a wrong MFA/recovery code like a wrong password.
 
@@ -4177,8 +4212,7 @@ class NotificationManager:
         """
         conn = get_db()
         admin_gids = [g['id'] for g in group_manager.get_all_groups()
-                      if '*' in g.get('permissions', [])
-                      or 'panel.approvals.manage' in g.get('permissions', [])]
+                      if group_manager.has_permission(g['id'], 'panel.approvals.manage')]
         if not admin_gids:
             return []
         placeholders = ','.join(['?'] * len(admin_gids))
@@ -4357,7 +4391,7 @@ class PendingActionManager:
             'approval_request',
             f'{label} — approval needed',
             f'{username} has requested: {label}',
-            link='/settings#approvals',
+            link='/settings.html#approvals',
             ref_type='pending_action', ref_id=action_id
         )
         return action_id
@@ -9754,6 +9788,11 @@ def api_mfa_verify_login():
     user = user_manager.get_user(temp_user_id)
     if not user:
         return api_error('User not found', 404)
+    # The account may have been locked or disabled since the password step, for
+    # one by wrong codes sent through another pending login.
+    if user_manager.is_login_blocked(temp_user_id):
+        session.clear()
+        return api_error('This account is locked or disabled. Try again later.', 401)
 
     verified = False
 
@@ -9820,6 +9859,11 @@ def _get_mfa_enroll_user():
     user = user_manager.get_user(user_id)
     if not user:
         return None, api_error('User not found', 404)
+    # An enrollment session is given out on the password alone. If MFA has been
+    # set up since, completing this one would replace the real second factor.
+    if user.get('mfaEnabled') or user_manager.is_login_blocked(user_id):
+        session.clear()
+        return None, api_error('This enrollment is no longer valid. Please log in again.', 400)
     return (user_id, user), None
 
 @app.route('/api/auth/mfa/enroll/setup', methods=['POST'])
@@ -9908,9 +9952,9 @@ def api_create_user():
     if not group_manager.get_group(group_id):
         return api_error('Invalid group', 400)
 
-    # Same rule as api_update_user_group: only an admin may mint an admin.
-    if group_manager.is_admin_group(group_id) and not _actor_is_admin():
-        return api_error('Only an administrator can create a user in an admin group', 403)
+    denied = _group_assign_denied(group_id)
+    if denied:
+        return denied
 
     user_id, message = user_manager.create_user(username, password, group_id, email)
 
@@ -9941,12 +9985,42 @@ def _admin_target_denied(user_id):
     panel.users.manage is a delegable permission, so on its own it must not be
     enough to reset, edit or remove an administrator — that would make it a
     path to full admin (issue #95). Only another admin may touch an admin.
+
+    The same goes for an account that holds a permission the caller does not:
+    resetting its password would be a way to use that permission.
     """
     if _actor_is_admin():
         return None
     target = user_manager.get_user(user_id)
-    if target and group_manager.is_admin_group(target.get('groupId')):
+    if not target:
+        return None
+    if group_manager.is_admin_group(target.get('groupId')):
         return api_error('Only an administrator can modify an administrator account', 403)
+    if _group_exceeds_actor(target.get('groupId')):
+        return api_error('This account has permissions you do not hold', 403)
+    return None
+
+def _group_exceeds_actor(group_id):
+    """True if a group holds a permission the caller lacks.
+
+    The default group never counts: every new account lands in it, so handling
+    its members is what panel.users.manage is for.
+    """
+    if _actor_is_admin() or not group_id or group_id == group_manager.get_default_group_id():
+        return False
+    _, actor = get_current_user()
+    return any(group_manager.has_permission(group_id, p)
+               and not user_manager.user_has_permission(actor, p)
+               for p in group_manager.ALL_PERMISSIONS)
+
+def _group_assign_denied(group_id):
+    """Error response if the caller may not put a user in this group, else None."""
+    if _actor_is_admin():
+        return None
+    if group_manager.is_admin_group(group_id):
+        return api_error('Only an administrator can assign an admin group', 403)
+    if _group_exceeds_actor(group_id):
+        return api_error('You cannot assign a group that holds permissions you do not', 403)
     return None
 
 @app.route('/api/admin/users/<user_id>/group', methods=['PUT'])
@@ -9962,11 +10036,12 @@ def api_update_user_group(user_id):
     if user_id == session.get('user_id'):
         return api_error('Cannot change your own group', 400)
 
-    # Only an admin may grant an admin (wildcard) group, so a delegated
-    # user-manager can't mint new admins through another account.
-    if group_manager.is_admin_group(group_id) and not _actor_is_admin():
-        return api_error('Only an administrator can assign an admin group', 403)
-    # ...and only an admin may move an existing admin out of one.
+    # A delegated user-manager can't mint admins, or hand out more than they
+    # hold, through another account...
+    denied = _group_assign_denied(group_id)
+    if denied:
+        return denied
+    # ...and only an admin may move an existing admin out of an admin group.
     denied = _admin_target_denied(user_id)
     if denied:
         return denied
@@ -10223,6 +10298,8 @@ def api_update_group(group_id):
     denied = _admin_group_denied(group_id)
     if not denied and permissions is not None:
         denied = _group_grant_error(permissions)
+    if not denied and data.get('isDefault'):
+        denied = _group_assign_denied(group_id)
     if denied:
         return denied
     priority = data.get('priority')
@@ -10270,7 +10347,7 @@ def api_set_default_group(group_id):
     # New registrations land in the default group, and admin-group accounts
     # skip the approval check in authenticate() — so making an admin group the
     # default is itself an admin-level decision.
-    denied = _admin_group_denied(group_id)
+    denied = _group_assign_denied(group_id)
     if denied:
         return denied
     if group_manager.set_default_group(group_id):
