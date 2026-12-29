@@ -1495,6 +1495,17 @@ def _iter_backup_files(server_path):
                 continue  # deleted since os.walk listed it, or a dangling symlink
 
 
+def unused_backup_name(backup_dir, name):
+    """name, or name with -2, -3, … before .zip if there is such a backup
+    already. Names are stamped to the second, and a second backup within it
+    would replace the first, along with what a rollback point relies on."""
+    stem, number = name.removesuffix('.zip'), 2
+    while (Path(backup_dir) / name).exists():
+        name = f'{stem}-{number}.zip'
+        number += 1
+    return name
+
+
 def write_server_backup(server_path, backup_path, compression_level=6, on_file=None):
     """
     Archive a whole server directory into backup_path. The one writer behind
@@ -8726,7 +8737,7 @@ def _job_backup(job_id, params, progress, cancel):
     timestamp = datetime.now().strftime('%Y-%m-%dT%H-%M-%S')
     backup_dir = BACKUPS_DIR / server_id
     backup_dir.mkdir(parents=True, exist_ok=True)
-    backup_name = params.get('customName') or f'backup-{timestamp}.zip'
+    backup_name = unused_backup_name(backup_dir, params.get('customName') or f'backup-{timestamp}.zip')
     backup_path = backup_dir / backup_name
 
     def on_file(i, total):
@@ -12672,7 +12683,7 @@ def _apply_version_change(server_id, new_version, current_version):
         backup_dir.mkdir(parents=True, exist_ok=True)
 
         timestamp = datetime.now().strftime('%Y-%m-%dT%H-%M-%S')
-        backup_name = f'pre-version-change-{timestamp}.zip'
+        backup_name = unused_backup_name(backup_dir, f'pre-version-change-{timestamp}.zip')
         backup_path = backup_dir / backup_name
 
         bk_size, checksum = write_server_backup(server_dir, backup_path)
