@@ -1424,7 +1424,10 @@ def upload_backup_to_external(backup_path, server_id, backup_name):
         import ftplib
         ftp_cfg = ext.get('ftp', {})
         host = ftp_cfg.get('host', '')
-        port = int(ftp_cfg.get('port', 21))
+        try:
+            port = int(ftp_cfg.get('port') or 21)
+        except (TypeError, ValueError):
+            return False, 'The FTP port is not a number'
         username = ftp_cfg.get('username', '')
         password = ftp_cfg.get('password', '')
         remote_path = ftp_cfg.get('remotePath', '/backups/').rstrip('/') + '/'
@@ -13168,6 +13171,7 @@ def get_player_stats(server_id, uuid):
 
 @app.route('/api/servers/<server_id>/players/<uuid>/inventory', methods=['GET'])
 @server_access_required
+@_nbt_serialized
 def get_player_inventory(server_id, uuid):
     """Extract inventory, armor and ender chest from player NBT data"""
     server_path = server_manager.get_server_path(server_id)
@@ -13194,11 +13198,20 @@ def get_player_inventory(server_id, uuid):
         nbt_data = nbt_editor.read_file(player_dat)
         nbt_json = nbt_editor.to_dict(nbt_data)
 
+        inventory = nbt_json.get('Inventory') or []
+        # A player's armor and off-hand are inventory slots up to 1.21.4 and
+        # entries of 'equipment' from 1.21.5 on.
+        equipment = nbt_json.get('equipment') or {}
+        worn = [equipment.get(slot) for slot in ('head', 'chest', 'legs', 'feet')]
+        armor = [i for i in worn if i] or [i for i in inventory if i.get('Slot') in (100, 101, 102, 103)]
+        offhand = ([equipment['offhand']] if equipment.get('offhand')
+                   else [i for i in inventory if i.get('Slot') == -106])
+
         return api_success({
-            'inventory': nbt_json.get('Inventory', []),
-            'armor': nbt_json.get('ArmorItems', []),
-            'enderChest': nbt_json.get('EnderItems', []),
-            'offhand': nbt_json.get('OffhandItem', []),
+            'inventory': [i for i in inventory if i.get('Slot') not in (100, 101, 102, 103, -106)],
+            'armor': armor,
+            'enderChest': nbt_json.get('EnderItems') or [],
+            'offhand': offhand,
             'health': nbt_json.get('Health'),
             'food': nbt_json.get('foodLevel'),
             'xpLevel': nbt_json.get('XpLevel'),
@@ -15247,6 +15260,16 @@ def _modrinth_request(method, path, params=None, json_body=None, timeout=15):
     return resp
 
 
+def _modrinth_get_or_none(path, params=None):
+    """_modrinth_get() for something a mod only refers to: None if Modrinth no
+    longer has it, so one withdrawn library does not fail the whole check."""
+    resp = _modrinth_request('GET', path, params=params)
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return resp.json()
+
+
 def _modrinth_get(path, params=None, timeout=15):
     """GET a Modrinth API path and return its JSON (raises on HTTP errors)."""
     resp = _modrinth_request('GET', path, params=params, timeout=timeout)
@@ -15455,7 +15478,7 @@ def modrinth_search(server_id):
                                  if c not in loader_names],
                 'loaders':      [c for c in h.get('categories', []) if c in loader_names],
                 'versions':     h.get('versions', []),
-                'gameVersions': h.get('display_categories', h.get('versions', [])),
+                'gameVersions': h.get('versions', []),
                 'latestVersion': h.get('latest_version'),
                 'projectType':  h.get('project_type'),
                 'author':       h.get('author'),
@@ -15790,7 +15813,11 @@ def _resolve_modrinth_dependencies(roots, installed, loader, mc_version,
                 return
             lookups += 1
             if dep.get('version_id'):
-                candidate = _modrinth_get(f"/version/{dep['version_id']}")
+                candidate = _modrinth_get_or_none(f"/version/{dep['version_id']}")
+                if candidate is None:
+                    if dep_pid:
+                        unresolved[dep_pid] = True
+                    continue
                 dep_pid = candidate.get('project_id')
                 if dep_pid in present or dep_pid in planned:
                     continue
@@ -15802,7 +15829,7 @@ def _resolve_modrinth_dependencies(roots, installed, loader, mc_version,
                     params['loaders'] = json.dumps([loader])
                 if mc_version:
                     params['game_versions'] = json.dumps([mc_version])
-                candidates = [c for c in _modrinth_get(f'/project/{dep_pid}/version', params=params)
+                candidates = [c for c in _modrinth_get_or_none(f'/project/{dep_pid}/version', params=params) or []
                               if _modrinth_jar_file(c)]
                 # Newest first; prefer a release over a beta/alpha
                 candidate = next((c for c in candidates if c.get('version_type') == 'release'),
@@ -17341,7 +17368,7 @@ def update_branding():
             return rejected
 
         # Create favicons directory if it doesn't exist
-        favicons_dir = os.path.join('public', 'favicons')
+        favicons_dir = str(BASE_DIR / 'public' / 'favicons')
         os.makedirs(favicons_dir, exist_ok=True)
         
         # Generate a unique filename to prevent overwriting
@@ -17536,6 +17563,13 @@ def _cookie_secure_mode(raw):
         return 'auto'
     return 'true' if raw in ('1', 'true', 'yes', 'on') else 'false'
 
+def _int_or(value, default):
+    """value as an int, or default if it is blank or not a number."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
 @app.route('/api/settings/network', methods=['GET'])
 @permission_required('panel.settings.view')
 def get_network_settings():
@@ -17545,8 +17579,8 @@ def get_network_settings():
         'corsOrigins':             env.get('CORS_ORIGINS', ''),
         'sessionCookieSecure':     _cookie_secure_mode(env.get('SESSION_COOKIE_SECURE', 'false')),
         'sessionCookieDomain':     env.get('SESSION_COOKIE_DOMAIN', ''),
-        'permanentSessionLifetime': int(env.get('PERMANENT_SESSION_LIFETIME', 604800)),
-        'port':                    int(env.get('PORT', 3000)),
+        'permanentSessionLifetime': _int_or(env.get('PERMANENT_SESSION_LIFETIME'), 604800),
+        'port':                    _int_or(env.get('PORT'), 3000),
     })
 
 @app.route('/api/settings/network', methods=['PUT'])
@@ -18989,16 +19023,33 @@ class JarBucketManager:
                     # Limit to MC 1.12+
                     try:
                         mc_parts = [int(x) for x in mc_ver.split('.')]
-                        if mc_parts[1] < 12:
+                        if mc_parts[0] == 1 and mc_parts[1] < 12:
                             continue
                     except (ValueError, IndexError):
                         continue
-                    # Last write wins — Maven lists ascending, so latest forge build per MC survives
-                    forge_map[mc_ver] = forge_ver
+                    # Compared, not taken in order: Forge's listing is newest
+                    # first for some Minecraft versions and last for others.
+                    if self._build_key(forge_ver) > self._build_key(forge_map.get(mc_ver, '')):
+                        forge_map[mc_ver] = forge_ver
                 return forge_map
         except Exception as e:
             print(f'[JarBucket] Error fetching Forge versions from Maven: {e}')
         return {}
+
+    @staticmethod
+    def _build_key(version):
+        """Sort key for a loader build number such as '14.23.5.2860'."""
+        return tuple(int(n) for n in re.findall(r'\d+', version))
+
+    def _loader_map(self, server_type):
+        """{Minecraft version: newest loader build} for 'forge' or 'neoforge',
+        from the cache while that is fresh."""
+        entry = self.cache.get('versions', {}).get(server_type, {})
+        cached = entry.get(f'{server_type}_map')
+        if cached and self._is_cache_valid(server_type):
+            return cached
+        fetch = self._fetch_forge_versions if server_type == 'forge' else self._fetch_neoforge_versions
+        return fetch() or cached or {}
 
     def _fetch_neoforge_versions(self):
         """Dynamically fetch NeoForge versions from Maven metadata (mc_version -> neoforge_version map)"""
@@ -19018,13 +19069,21 @@ class JarBucketManager:
                     # Skip non-stable (rc, beta, pre, alpha)
                     if any(x in ver_lower for x in ['rc', 'beta', 'pre', 'alpha']):
                         continue
-                    # NeoForge format: "21.5.96" -> MC "1.21.5"; "21.0.167" -> MC "1.21"
+                    # NeoForge drops the "1." of old Minecraft versions and pads
+                    # with zeros: "21.5.96" -> MC 1.21.5, "21.0.167" -> 1.21,
+                    # "26.1.2.130" -> 26.1.2, "26.2.0.57" -> 26.2.
                     parts = ver_str.split('.')
-                    if len(parts) < 2:
+                    if len(parts) < 3 or not all(p.isdigit() for p in parts):
                         continue
-                    mc_ver = f'1.{parts[0]}' if parts[1] == '0' else f'1.{parts[0]}.{parts[1]}'
-                    # Last write wins — latest NeoForge build per MC version survives
-                    neo_map[mc_ver] = ver_str
+                    if int(parts[0]) >= 26:
+                        if len(parts) < 4:
+                            continue
+                        mc_parts = parts[:3]
+                    else:
+                        mc_parts = ['1', *parts[:2]]
+                    mc_ver = '.'.join(mc_parts[:2] if mc_parts[2] == '0' else mc_parts)
+                    if self._build_key(ver_str) > self._build_key(neo_map.get(mc_ver, '')):
+                        neo_map[mc_ver] = ver_str
                 return neo_map
         except Exception as e:
             print(f'[JarBucket] Error fetching NeoForge versions from Maven: {e}')
@@ -19164,10 +19223,9 @@ class JarBucketManager:
         if versions:
             if 'versions' not in self.cache:
                 self.cache['versions'] = {}
-            self.cache['versions'][server_type] = {
-                'lastUpdated': datetime.now().isoformat(),
-                'data': versions
-            }
+            # update(), so that the forge/neoforge build map stored above stays.
+            self.cache['versions'].setdefault(server_type, {}).update(
+                lastUpdated=datetime.now().isoformat(), data=versions)
             self.cache['lastUpdated'] = datetime.now().isoformat()
             self._save_cache()
         
@@ -19238,16 +19296,13 @@ class JarBucketManager:
             download_url, file_hash = self._fetch_fabric_download_url(version)
             filename = f"fabric-{version}.jar"
         elif server_type == 'forge':
-            # Prefer the dynamically fetched map stored during get_versions(); re-fetch on cache miss
-            forge_map = self.cache.get('versions', {}).get('forge', {}).get('forge_map') or self._fetch_forge_versions()
-            forge_ver = forge_map.get(version) if forge_map else None
+            forge_ver = self._loader_map('forge').get(version)
             if forge_ver:
                 download_url = self.get_link('forge', 'installerTemplate').format(
                     mc_version=version, forge_version=forge_ver)
                 filename = f"forge-{version}-{forge_ver}-installer.jar"
         elif server_type == 'neoforge':
-            neo_map = self.cache.get('versions', {}).get('neoforge', {}).get('neoforge_map') or self._fetch_neoforge_versions()
-            neo_ver = neo_map.get(version) if neo_map else None
+            neo_ver = self._loader_map('neoforge').get(version)
             if neo_ver:
                 download_url = self.get_link('neoforge', 'installerTemplate').format(
                     neoforge_version=neo_ver)
