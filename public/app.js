@@ -707,7 +707,9 @@ function connectWebSocket() {
       if (data.type === 'status') {
         const status = data.status || (data.running ? 'running' : 'stopped');
         updateServerStatus(status, data.running);
+        loadServerUsage();
       }
+      if (data.type === 'rollback_points') loadRollbackPoints();
     }
     // Update server list status
     if (data.type === 'status') {
@@ -811,9 +813,10 @@ function onJobFinished(job) {
   }
 
   // Refresh affected views.
-  if ((job.type === 'backup' || job.type === 'restore') &&
+  if (['backup', 'restore', 'rollback'].includes(job.type) &&
       job.status === 'completed' && job.serverId === currentServerId) {
-    if (typeof loadBackups === 'function') loadBackups();
+    loadBackups();
+    if (job.type !== 'backup') loadServerDetails(); // the version may have changed
   }
   if (job.type === 'delete_server' && job.status === 'completed') {
     loadServers();
@@ -1072,6 +1075,8 @@ function updateServerInList(serverId, isRunning, status) {
 async function selectServer(serverId) {
   currentServerId = serverId;
   currentServerCategory = null;  // set from the server details fetch below
+  renderServerUsage(null);
+  renderRollbackPoints(null);
   currentPath = '';
   backupHistoryLoaded = false;  // Reset history state on server change
   
@@ -1113,6 +1118,8 @@ async function loadServerDetails() {
     document.getElementById('server-name').textContent = _nameParts.join(' - ');
     const status = server.status || (server.running ? 'running' : 'stopped');
     updateServerStatus(status, server.running);
+    loadServerUsage();
+    loadRollbackPoints();
     
     // Show/hide Mods tab based on server category
     const modsTabBtn = document.getElementById('mods-tab-btn');
@@ -1158,6 +1165,208 @@ async function loadServerDetails() {
     }
   } catch (error) {
     console.error('Failed to load server details:', error);
+  }
+}
+
+// ==================== Resource Usage ====================
+
+async function loadServerUsage() {
+  const serverId = currentServerId;
+  if (!serverId) return;
+  try {
+    const data = await apiRequest(`/api/servers/${serverId}/resources`);
+    if (serverId === currentServerId) renderServerUsage(data);
+  } catch (error) {
+    console.error('Failed to load resource usage:', error);
+  }
+}
+
+// "2 hours", "hour", "30 minutes": the period the restart budget counts over.
+function crashWindowText(seconds) {
+  if (seconds === 3600) return 'hour';
+  return seconds % 3600 === 0 ? `${seconds / 3600} hours` : `${Math.round(seconds / 60)} minutes`;
+}
+
+function renderServerUsage(data) {
+  const el = document.getElementById('server-usage');
+  const items = [];
+  const usage = (data && data.running && data.usage) || {};
+  const limits = (data && data.limits) || {};
+
+  if (usage.memoryBytes !== undefined) {
+    const limit = limits.memoryLimitMb * 1024 * 1024;
+    const share = limit ? usage.memoryBytes / limit * 100 : 0;
+    const level = share > 100 ? 'over' : share > 85 ? 'near' : '';
+    items.push(`<span class="usage-item ${level}">Memory ${formatBytes(usage.memoryBytes)}${limit
+      ? ` of ${formatBytes(limit)}<span class="usage-meter"><span style="width:${Math.min(100, share).toFixed(0)}%"></span></span>`
+      : ''}</span>`);
+    const cores = limits.cpuAffinity ? limits.cpuAffinity.length : 0;
+    items.push(`<span class="usage-item" title="Share of the whole machine">CPU ${usage.cpuPercent}%${cores
+      ? ` (limited to ${cores} of ${limits.hostCores} cores)` : ''}</span>`);
+  }
+  if (data && data.restartsUsed > 0) {
+    items.push(`<span class="usage-item near">Restarted after a crash ${data.restartsUsed} of ${data.restartAttempts} times in the last ${crashWindowText(data.crashWindowSeconds)}</span>`);
+  }
+  el.innerHTML = items.join('');
+  el.style.display = items.length ? '' : 'none';
+}
+
+// The server measures itself every 10 seconds; no point in asking more often.
+setInterval(() => {
+  if (currentServerId && lastServerRunning && !document.hidden) loadServerUsage();
+}, 10000);
+
+// ==================== Rollback Points ====================
+
+let _rollbackPoints = [];
+
+const ROLLBACK_STATUS = {
+  pending: ['Being watched', 'badge-info'],
+  verified: ['No crash since', 'badge-success'],
+  failed: ['Crashed afterwards', 'badge-danger'],
+  rolled_back: ['Rolled back', 'badge-secondary'],
+  dismissed: ['Dismissed', 'badge-secondary']
+};
+
+async function loadRollbackPoints() {
+  const serverId = currentServerId;
+  if (!serverId) return;
+  try {
+    const data = await apiRequest(`/api/servers/${serverId}/rollback-points`);
+    if (serverId === currentServerId) renderRollbackPoints(data);
+  } catch (error) {
+    console.error('Failed to load rollback points:', error);
+  }
+}
+
+// Pass null while another server's points are being fetched.
+function renderRollbackPoints(data) {
+  _rollbackPoints = data ? data.points : [];
+  renderRollbackBanner(data);
+
+  const list = document.getElementById('rollback-list');
+  if (_rollbackPoints.length === 0) {
+    list.innerHTML = `<tr><td colspan="5" class="empty-message">${data ? 'No rollback points yet' : 'Loading…'}</td></tr>`;
+    return;
+  }
+  list.innerHTML = _rollbackPoints.map(p => {
+    const [statusText, statusClass] = ROLLBACK_STATUS[p.status] || [p.status, 'badge-secondary'];
+    const id = escapeAttr(p.id);
+    return `
+      <tr>
+        <td>${escapeHtml(p.label || p.backupName)}</td>
+        <td>${formatDateTime(p.created)}</td>
+        <td>${p.backupExists ? formatBytes(p.backupSize) : '<span class="badge badge-warning">Backup deleted</span>'}</td>
+        <td><span class="badge ${statusClass}" title="${escapeAttrValue(p.detail || '')}">${escapeHtml(statusText)}</span></td>
+        <td>
+          <div class="file-actions-cell">
+            ${p.backupExists ? `<button class="btn btn-success btn-small action-btn" onclick="rollBackTo('${id}')">Roll Back</button>` : ''}
+            <button class="btn btn-small action-btn" onclick="deleteRollbackPoint('${id}')" title="Remove from this list. The backup is kept.">Remove</button>
+          </div>
+        </td>
+      </tr>`;
+  }).join('');
+}
+
+function renderRollbackBanner(data) {
+  const banner = document.getElementById('rollback-banner');
+  const point = data && data.openPoint;
+  const failed = point && point.status === 'failed';
+  // A manual restore point that is still being watched is nothing to announce.
+  if (!point || (!failed && point.kind === 'manual')) {
+    banner.style.display = 'none';
+    banner.innerHTML = '';
+    return;
+  }
+
+  const label = escapeHtml(point.label || point.backupName);
+  const after = point.kind === 'manual' ? `after the restore point “${label}”` : `after “${label}”`;
+  const minutes = Math.max(1, Math.round(data.healthWindowSeconds / 60));
+  const text = failed
+    ? `<strong>The server crashed ${after}.</strong> It ${escapeHtml(point.detail || 'stopped unexpectedly')}. ${point.backupExists
+        ? 'You can go back to how it was before.' : 'The backup from before has been deleted, so this can’t be undone here.'}`
+    : `<strong>${label} is done.</strong> MServer is watching for a crash until the server has run for ${minutes} minute${minutes === 1 ? '' : 's'}.`;
+  banner.className = `rollback-banner${failed ? ' failed' : ''}`;
+  banner.innerHTML = `
+    <span class="rollback-banner-text">${text}</span>
+    <span class="rollback-banner-actions">
+      ${point.backupExists ? `<button class="btn btn-small ${failed ? 'btn-success' : ''}" onclick="rollBackTo('${escapeAttr(point.id)}')">↩️ Roll Back</button>` : ''}
+      <button class="btn btn-small" onclick="dismissRollbackPoint('${escapeAttr(point.id)}')">${failed ? 'Keep the Change' : 'Hide'}</button>
+    </span>`;
+  banner.style.display = '';
+}
+
+async function rollBackTo(pointId) {
+  const point = _rollbackPoints.find(p => p.id === pointId);
+  if (!currentServerId || !point) return;
+  const serverId = currentServerId;
+  if (!await confirmAction(
+    `This puts all of the server's files back to how they were on ${formatDateTime(point.created)}, before “${point.label || point.backupName}”. `
+    + 'Everything since then is lost, including what players built. Create a backup first if you may want it back. A running server is stopped and started again.',
+    { title: 'Roll Back', icon: '↩️', okText: 'Roll Back' })) return;
+
+  try {
+    const result = await apiRequest(`/api/servers/${serverId}/rollback-points/${pointId}/restore`, { method: 'POST' });
+    if (result.pending) return;
+    showNotification('↩️ Rollback started. See Tasks for progress.', 'info');
+    openJobsPanel();
+  } catch (error) {
+    showNotification('Failed to roll back: ' + error.message, 'error');
+  }
+}
+
+async function dismissRollbackPoint(pointId) {
+  if (!currentServerId) return;
+  try {
+    await apiRequest(`/api/servers/${currentServerId}/rollback-points/${pointId}/dismiss`, { method: 'POST' });
+    loadRollbackPoints();
+  } catch (error) {
+    showNotification('Failed to dismiss: ' + error.message, 'error');
+  }
+}
+
+async function deleteRollbackPoint(pointId) {
+  const point = _rollbackPoints.find(p => p.id === pointId);
+  if (!currentServerId || !point) return;
+  const serverId = currentServerId;
+  if (!await confirmAction(
+    `Remove “${point.label || point.backupName}” from the rollback points?${point.backupExists ? ' Its backup stays in the Backups list.' : ''}`,
+    { title: 'Remove Rollback Point', icon: '🗑️', okText: 'Remove' })) return;
+  try {
+    await apiRequest(`/api/servers/${serverId}/rollback-points/${pointId}`, { method: 'DELETE' });
+    loadRollbackPoints();
+  } catch (error) {
+    showNotification('Failed to remove: ' + error.message, 'error');
+  }
+}
+
+function openRestorePointModal() {
+  if (!currentServerId) return;
+  const input = document.getElementById('restore-point-label');
+  input.value = '';
+  document.getElementById('restore-point-modal').classList.add('active');
+  input.focus();
+}
+
+function closeRestorePointModal() {
+  document.getElementById('restore-point-modal').classList.remove('active');
+}
+
+async function createRestorePoint(e) {
+  e.preventDefault();
+  if (!currentServerId) return;
+  const label = document.getElementById('restore-point-label').value.trim();
+  closeRestorePointModal();
+  try {
+    const result = await apiRequest(`/api/servers/${currentServerId}/rollback-points`, {
+      method: 'POST',
+      body: JSON.stringify({ label })
+    });
+    if (result.pending) return;
+    showNotification('📍 Creating the restore point. See Tasks for progress.', 'info');
+    openJobsPanel();
+  } catch (error) {
+    showNotification('Failed to create the restore point: ' + error.message, 'error');
   }
 }
 
@@ -3756,6 +3965,67 @@ async function importWorld(e) {
   }
 }
 
+// Selects a value even if it is not one of the options offered: a heap size
+// typed by hand would otherwise leave the box empty and be saved as nothing.
+function setSelectValue(id, value) {
+  const select = document.getElementById(id);
+  if (![...select.options].some(o => o.value === value)) {
+    select.add(new Option(value.replace(/G$/, ' GB').replace(/M$/, ' MB').replace(/K$/, ' KB'), value));
+  }
+  select.value = value;
+}
+
+let _hostCores = 0;
+
+// Fills the crash recovery and limit fields of the edit form.
+async function fillLimitFields(server) {
+  document.getElementById('input-auto-restart').checked = !!server.autoRestart;
+  document.getElementById('input-restart-attempts').value = server.restartAttempts || 3;
+  document.getElementById('input-memory-limit').value = server.memoryLimitMb || '';
+  document.getElementById('input-cpu-limit').value = server.cpuLimitPercent || '';
+  document.getElementById('input-limit-action').value = server.limitAction || 'warn';
+  updateLimitHints();
+  try {
+    const data = await apiRequest(`/api/servers/${server.id}/resources`);
+    _hostCores = data.limits.hostCores;
+    document.getElementById('restart-window-text').textContent = crashWindowText(data.crashWindowSeconds);
+    updateLimitHints();
+  } catch (error) {
+    console.error('Failed to load resource limits:', error);
+  }
+}
+
+// Says what the limits typed into the edit form will actually do.
+function updateLimitHints() {
+  const memory = numberInput('input-memory-limit', 0);
+  const cpu = numberInput('input-cpu-limit', 0);
+  const isBedrock = document.getElementById('input-category').value === 'bedrock';
+  const maxRam = document.getElementById('input-max-ram').value;
+  const heapMb = parseInt(maxRam, 10) * ({ G: 1024, K: 1 / 1024 }[maxRam.slice(-1)] || 1);
+
+  let memoryHint = 'Counts everything the server process uses';
+  if (memory > 0 && isBedrock) {
+    memoryHint = 'Bedrock can’t be held to a limit, only watched';
+  } else if (memory > 0 && heapMb > memory) {
+    memoryHint = `Java gets ${memory} MB instead of the ${maxRam.replace(/G$/, ' GB').replace(/M$/, ' MB')} Max RAM above`;
+  } else if (memory > 0) {
+    memoryHint = 'Java needs some memory on top of Max RAM, so leave some room above it';
+  }
+  document.getElementById('memory-limit-hint').textContent = memoryHint;
+
+  let cpuHint = 'Share of the whole machine';
+  if (_hostCores && cpu > 0) {
+    const cores = Math.max(1, Math.min(_hostCores, Math.round(_hostCores * cpu / 100)));
+    cpuHint = `The server may use ${cores} of this machine's ${_hostCores} cores`;
+  } else if (_hostCores) {
+    cpuHint += `, which has ${_hostCores} cores`;
+  }
+  document.getElementById('cpu-limit-hint').textContent = cpuHint;
+
+  document.getElementById('input-limit-action').disabled = memory <= 0;
+  document.getElementById('input-restart-attempts').disabled = !document.getElementById('input-auto-restart').checked;
+}
+
 async function openEditServerModal() {
   if (!currentServerId) return;
   
@@ -3793,8 +4063,8 @@ async function openEditServerModal() {
       .replace(/-Xmx\d+[GMK]/gi, '')
       .trim();
     
-    document.getElementById('input-min-ram').value = minRamMatch ? minRamMatch[1] : '1G';
-    document.getElementById('input-max-ram').value = maxRamMatch ? maxRamMatch[1] : '2G';
+    setSelectValue('input-min-ram', minRamMatch ? minRamMatch[1].toUpperCase() : '1G');
+    setSelectValue('input-max-ram', maxRamMatch ? maxRamMatch[1].toUpperCase() : '2G');
     document.getElementById('input-jvm-args').value = extraArgs;
     // Show version management section and load current version + AutoStart from managed.conf
     const versionSection = document.getElementById('version-management-section');
@@ -3803,6 +4073,7 @@ async function openEditServerModal() {
     // Default autoStart from config.json; may be overridden by managed.conf below
     document.getElementById('input-auto-start').checked = !!server.autoStart;
 
+    fillLimitFields(server);
     loadServerSharing(currentServerId);
 
     const publicModsField = document.getElementById('public-mods-field');
@@ -4137,7 +4408,12 @@ async function saveServer(e) {
     executable: executable,
     javaArgs: isBedrock ? '' : javaArgs,
     category: category,
-    autoStart: document.getElementById('input-auto-start').checked
+    autoStart: document.getElementById('input-auto-start').checked,
+    autoRestart: document.getElementById('input-auto-restart').checked,
+    restartAttempts: numberInput('input-restart-attempts', 3),
+    memoryLimitMb: numberInput('input-memory-limit', 0),
+    cpuLimitPercent: numberInput('input-cpu-limit', 0),
+    limitAction: document.getElementById('input-limit-action').value
   };
   
   const publicModsField = document.getElementById('public-mods-field');
@@ -5334,6 +5610,7 @@ async function loadBackups() {
   
   // Load schedule status
   loadBackupSchedule();
+  loadRollbackPoints();
   
   showTableSkeleton('backup-list', 4, 4);
   

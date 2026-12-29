@@ -5904,6 +5904,13 @@ class ServerManager:
             conn.commit()
 
         server_config = self.get_server_config(server_id)
+        # What the panel itself does about a crash or an overrun applies to a
+        # running server at once; the caps are part of how it was launched.
+        instance = self.servers.get(server_id)
+        if instance is not None:
+            instance.auto_restart = server_config['autoRestart']
+            instance.restart_attempts = server_config['restartAttempts']
+            instance.limit_action = server_config['limitAction']
         server_dir = Path(server_config.get('serverPath', ''))
         managed_conf_path = server_dir / 'managed.conf'
         if managed_conf_path.exists():
@@ -7803,7 +7810,9 @@ class RollbackManager:
         Any point already 'pending' for this server is superseded — marked
         'verified' with a note — because the newer change is now the thing under
         test, and leaving two open points would make a later crash ambiguous
-        about which change to undo.
+        about which change to undo. A newer version change also closes any
+        'failed' point, whose change it replaces; the point can still be
+        rolled back to from the list.
         """
         conn = get_db()
         conn.execute(
@@ -7811,6 +7820,12 @@ class RollbackManager:
                SET status='verified', detail='Superseded by a newer change', resolved=?
                WHERE server_id=? AND status=?""",
             (datetime.now().isoformat(), server_id, self.OPEN_STATUS))
+        if kind == 'version_change':
+            conn.execute(
+                """UPDATE rollback_points
+                   SET status='dismissed', detail='Superseded by a newer change', resolved=?
+                   WHERE server_id=? AND status='failed'""",
+                (datetime.now().isoformat(), server_id))
         point_id = str(uuid.uuid4())
         conn.execute(
             '''INSERT INTO rollback_points
@@ -7820,7 +7835,14 @@ class RollbackManager:
             (point_id, server_id, kind, backup_name, label or '', from_version,
              to_version, engine, self.OPEN_STATUS, datetime.now().isoformat(), created_by))
         conn.commit()
+        self._changed(server_id)
         return self.get(point_id)
+
+    @staticmethod
+    def _changed(server_id):
+        """Tell everyone watching the server to read its rollback points again."""
+        socketio.emit('message', {'type': 'rollback_points', 'serverId': server_id},
+                      to=f'server_{server_id}', namespace='/')
 
     def get(self, point_id):
         """Return one rollback point as a dict, or None."""
@@ -7849,7 +7871,21 @@ class RollbackManager:
             'UPDATE rollback_points SET status=?, detail=?, resolved=? WHERE id=?',
             (status, detail, datetime.now().isoformat(), point_id))
         conn.commit()
-        return self.get(point_id)
+        point = self.get(point_id)
+        if point:
+            self._changed(point['serverId'])
+        return point
+
+    def close_newer(self, point):
+        """Close the open points of changes made after this one, once it has
+        been rolled back to: those changes are gone from the server too."""
+        conn = get_db()
+        conn.execute(
+            """UPDATE rollback_points
+               SET status='dismissed', detail='Undone by rolling back to an earlier point', resolved=?
+               WHERE server_id=? AND created>? AND status IN ('pending', 'failed')""",
+            (datetime.now().isoformat(), point['serverId'], point['created']))
+        conn.commit()
 
     def mark_healthy(self, server_id):
         """Promote a still-pending point to 'verified' — the change held up.
@@ -7865,6 +7901,8 @@ class RollbackManager:
             (f'Server ran for {ROLLBACK_HEALTH_WINDOW_SECONDS}s after the change',
              datetime.now().isoformat(), server_id, self.OPEN_STATUS))
         conn.commit()
+        if cur.rowcount:
+            self._changed(server_id)
         return cur.rowcount
 
     def mark_crashed(self, server_id, detail):
@@ -7888,6 +7926,8 @@ class RollbackManager:
             change = point.get('label') or (
                 f"version change {point.get('fromVersion') or '?'} → "
                 f"{point.get('toVersion') or '?'}")
+            if point['kind'] == 'manual':
+                change = f'the restore point "{change}" was taken'
             notification_manager.notify_admins(
                 'system', f'Update may have failed — {name}',
                 f'"{name}" {detail} after {change}. A rollback point from before the '
@@ -7908,10 +7948,14 @@ class RollbackManager:
 
     def delete(self, point_id):
         """Forget a rollback point. The archive it names is left on disk."""
+        point = self.get(point_id)
+        if not point:
+            return False
         conn = get_db()
-        cur = conn.execute('DELETE FROM rollback_points WHERE id=?', (point_id,))
+        conn.execute('DELETE FROM rollback_points WHERE id=?', (point_id,))
         conn.commit()
-        return cur.rowcount > 0
+        self._changed(point['serverId'])
+        return True
 
     @staticmethod
     def _row_to_dict(row):
@@ -9314,6 +9358,7 @@ def _job_rollback(job_id, params, progress, cancel):
     except Exception as e:
         app.logger.error(f'[Rollback] Version re-sync failed for {server_id}: {e}')
 
+    rollback_manager.close_newer(point)
     rollback_manager.set_status(
         point_id, 'rolled_back',
         f"Restored {point['backupName']}" +
@@ -12290,8 +12335,15 @@ def get_server(server_id):
 @app.route('/api/servers/<server_id>', methods=['PUT'])
 @server_access_required
 def update_server(server_id):
-    """Update a server's configuration"""
-    user_id, user = get_current_user()
+    """
+    Update a server's configuration. Subject to the serverEdit policy.
+
+    JSON body: any of the fields GET returns; the edit form sends all of them.
+    Only those that differ from the current settings are applied, so that is
+    also all an approver sees and all that a later approval changes. Memory and
+    CPU limits take effect at the server's next start, the rest at once.
+    """
+    _user_id, user = get_current_user()
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return api_error('A JSON object is required', 400)
@@ -12299,26 +12351,33 @@ def update_server(server_id):
         return api_error('Server name is required', 400)
     if 'category' in data and data['category'] not in SERVER_CATEGORIES:
         return api_error(f'category must be one of: {", ".join(SERVER_CATEGORIES)}', 400)
-    data.pop('server_id', None)
 
-    # Don't allow updating certain fields
-    data.pop('id', None)
-    data.pop('created', None)
-    data.pop('owner', None)
-    data.pop('serverPath', None)
-    # Approval is granted only through /api/admin/servers/<id>/approve.
-    data.pop('approved', None)
+    current = server_manager.get_server_config(server_id)
+    server_dir = Path(current['serverPath'])
+    managed = server_manager._read_managed_conf(server_dir) if server_dir.exists() else {}
+    current['publicModsDownload'] = managed.get('PublicModsDownload', 'true').lower() != 'false'
+    shown = {'serverType': managed.get('Engine'), 'version': managed.get('Version')}  # as GET has them
+    # Approval is granted only through /api/admin/servers/<id>/approve, and the
+    # launch file name follows from the category.
+    fixed = ('created', 'owner', 'serverPath', 'approved', 'executable')
+    changes = {k: v for k, v in data.items()
+               if k in current and k not in fixed and v != current[k] and not (v and v == shown.get(k))}
+    # managed.conf keeps an AutoStart of its own, which the edit form prefers.
+    if 'autoStart' in data and 'AutoStart' in managed:
+        if bool(data['autoStart']) != (managed['AutoStart'].lower() == 'true'):
+            changes['autoStart'] = data['autoStart']
+    if not changes:
+        return api_success()
 
     def do_update():
-        if server_manager.update_server(server_id, **data):
+        if server_manager.update_server(server_id, **changes):
             return jsonify({'success': True}), 200
         return api_error('Server not found', 404)
 
-    cfg = server_manager.get_server_config(server_id)
-    server_name = cfg.get('name', server_id) if cfg else server_id
+    server_name = current['name']
     result, status = check_action_policy(
-        'serverEdit', user, {**data, 'serverName': server_name}, target_id=server_id,
-        execute_fn=do_update,
+        'serverEdit', user, {'action': 'edit settings', **changes, 'serverName': server_name},
+        target_id=server_id, execute_fn=do_update, replay_json=changes,
         description=f'{user.get("username","Unknown")} edited server "{server_name}".')
     return jsonify(result) if isinstance(result, dict) else result, status
 
@@ -17287,6 +17346,7 @@ def verify_backup(server_id):
 # ==================== Rollback Points (issue #40) ====================
 
 @app.route('/api/servers/<server_id>/rollback-points', methods=['GET'])
+@limiter.limit(POLLED_READ_LIMIT)
 @server_access_required
 def get_rollback_points(server_id):
     """List this server's rollback points, newest first.
@@ -17425,6 +17485,7 @@ def delete_rollback_point(server_id, point_id):
 # ==================== Per-server Resource Usage (issue #40) ====================
 
 @app.route('/api/servers/<server_id>/resources', methods=['GET'])
+@limiter.limit(POLLED_READ_LIMIT)
 @server_access_required
 def get_server_resources(server_id):
     """Report a server's configured caps and, when it is running, its live usage.
