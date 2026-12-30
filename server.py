@@ -12,6 +12,7 @@ import gzip
 import json
 import shutil
 import signal
+import stat
 import atexit
 import zipfile
 import subprocess
@@ -36,6 +37,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
+from contextlib import ExitStack, contextmanager
 from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -46,12 +48,13 @@ from dotenv import load_dotenv
 # module-level env reads in them (e.g. db.py's DB_PATH) see the configured values.
 load_dotenv()
 
-from flask import Flask, request, jsonify, send_from_directory, send_file, session, redirect, make_response
+from flask import Flask, request, jsonify, send_from_directory, send_file, session, redirect, make_response, g as request_g
 from flask_socketio import SocketIO, emit, join_room, leave_room
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_wtf.csrf import CSRFProtect, generate_csrf, CSRFError
 from flask.sessions import SecureCookieSessionInterface
+from werkzeug.datastructures import FileStorage, ImmutableMultiDict
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -233,6 +236,12 @@ limiter = Limiter(
 POLLED_READ_LIMIT = _env_str('RATE_LIMIT_POLLED', '240 per minute')
 
 
+@limiter.request_filter
+def _approved_replay_not_limited():
+    """A request re-run by _replay_held_request() was counted when it was made."""
+    return request_g.get('approved_replay', False)
+
+
 @app.errorhandler(429)
 def handle_rate_limited(e):
     """JSON instead of Flask-Limiter's HTML page, so the frontend can show it."""
@@ -297,6 +306,7 @@ def _env_path(key, default):
 SERVERS_DIR = _env_path('SERVERS_DIR', BASE_DIR / 'servers')
 BACKUPS_DIR = _env_path('BACKUPS_DIR', BASE_DIR / 'backups')
 UPLOADS_DIR = BASE_DIR / 'uploads'
+HELD_REQUESTS_DIR = UPLOADS_DIR / 'held'   # requests waiting for approval, uploads included
 JOBS_TMP_DIR = UPLOADS_DIR / 'jobs'   # prepared zip-download artifacts produced by JobManager
 RESOURCEPACKS_DIR = BASE_DIR / 'public' / 'resourcepacks'
 SETTINGS_PATH = BASE_DIR / 'settings.json'
@@ -333,6 +343,10 @@ BEDROCK_BANS_FILE = '.mserver_bans.json'
 # version ran it as a child of bash, and Kill (or the forced kill after a slow
 # Stop) then ended only the bash wrapper, leaving bedrock_server running and
 # holding its ports while the panel showed it stopped (issue #109).
+MAX_EDITABLE_FILE_BYTES = 10 * 1024 * 1024  # files/read holds the file in memory
+
+SERVER_CATEGORIES = ('unmodded', 'modded', 'bedrock')
+
 BEDROCK_LAUNCHER_LEGACY_LINE = 'LD_LIBRARY_PATH=. ./bedrock_server\n'
 BEDROCK_LAUNCHER_EXEC_LINES = 'export LD_LIBRARY_PATH=.\nexec ./bedrock_server\n'
 BEDROCK_LAUNCHER = '#!/bin/bash\ncd "$(dirname "$0")"\n' + BEDROCK_LAUNCHER_EXEC_LINES
@@ -375,6 +389,14 @@ CRASH_WINDOW_SECONDS = _env_int('CRASH_WINDOW_SECONDS', 3600)
 # never treated as hung: a large modpack can take longer than this to boot, and
 # killing it mid-start only guarantees it never finishes (issue #117).
 HANG_RESTART_SECONDS = _env_int('HANG_RESTART_SECONDS', 300)
+# How long a server gets to save and exit after `stop` before it is killed.
+STOP_TIMEOUT_SECONDS = max(5, _env_int('STOP_TIMEOUT_SECONDS', 60))
+
+# Days finished jobs and read/dismissed notifications are kept; 0 = forever.
+HISTORY_RETENTION_DAYS = _env_int('HISTORY_RETENTION_DAYS', 90)
+
+# Disk space that requests waiting for approval may take up together.
+HELD_REQUESTS_MAX_GB = _env_int('HELD_REQUESTS_MAX_GB', 50)
 
 # --- Rollback points (issue #40) ---
 # How long a server must stay up after a risky change before the rollback point
@@ -396,7 +418,7 @@ RESOURCE_BREACH_SAMPLES = _env_int('RESOURCE_BREACH_SAMPLES', 3)
 RESOURCE_MEMORY_GRACE_PERCENT = _env_int('RESOURCE_MEMORY_GRACE_PERCENT', 25)
 
 # Ensure directories exist
-for directory in [SERVERS_DIR, BACKUPS_DIR, UPLOADS_DIR, JOBS_TMP_DIR, TOOLS_DIR, RESOURCEPACKS_DIR]:
+for directory in [SERVERS_DIR, BACKUPS_DIR, UPLOADS_DIR, HELD_REQUESTS_DIR, JOBS_TMP_DIR, TOOLS_DIR, RESOURCEPACKS_DIR]:
     directory.mkdir(parents=True, exist_ok=True)
 
 
@@ -535,6 +557,7 @@ class SettingsManager:
                 'serverLifecycle':    'allow',
                 'backupCreate':       'allow',
                 'backupDelete':       'allow',
+                'backupRestore':      'allow',
                 'fileUpload':         'allow',
                 'modManagement':      'allow',
                 'playerManagement':   'allow',
@@ -690,8 +713,8 @@ class SettingsManager:
     VALID_POLICIES = {'allow', 'notify', 'require_approval'}
     POLICY_KEYS = {
         'registration', 'serverCreate', 'serverDelete', 'serverEdit',
-        'serverLifecycle', 'backupCreate', 'backupDelete', 'fileUpload',
-        'modManagement', 'playerManagement',
+        'serverLifecycle', 'backupCreate', 'backupDelete', 'backupRestore',
+        'fileUpload', 'modManagement', 'playerManagement',
     }
 
     def get_policies(self):
@@ -1343,11 +1366,12 @@ class StatsManager:
 
 # ==================== Backup Helpers ====================
 
-def verify_backup_file(backup_path):
+def verify_backup_file(backup_path, final_name=None):
     """Verify a ZIP backup's integrity and compute its SHA-256 checksum.
 
     Returns (ok: bool, checksum: str|None, error: str|None).
-    Also writes a .sha256 sidecar file next to the backup.
+    Also writes a .sha256 sidecar file next to the backup. final_name is the
+    name the archive will be renamed to, for one still being written.
     """
     backup_path = Path(backup_path)
     try:
@@ -1362,8 +1386,8 @@ def verify_backup_file(backup_path):
                 sha256.update(chunk)
         checksum = sha256.hexdigest()
 
-        sidecar = backup_path.with_suffix('.sha256')
-        sidecar.write_text(f"{checksum}  {backup_path.name}\n")
+        final_path = backup_path.with_name(final_name) if final_name else backup_path
+        final_path.with_suffix('.sha256').write_text(f"{checksum}  {final_path.name}\n")
 
         return True, checksum, None
     except zipfile.BadZipFile as e:
@@ -1415,7 +1439,10 @@ def upload_backup_to_external(backup_path, server_id, backup_name):
         import ftplib
         ftp_cfg = ext.get('ftp', {})
         host = ftp_cfg.get('host', '')
-        port = int(ftp_cfg.get('port', 21))
+        try:
+            port = int(ftp_cfg.get('port') or 21)
+        except (TypeError, ValueError):
+            return False, 'The FTP port is not a number'
         username = ftp_cfg.get('username', '')
         password = ftp_cfg.get('password', '')
         remote_path = ftp_cfg.get('remotePath', '/backups/').rstrip('/') + '/'
@@ -1445,6 +1472,168 @@ def upload_backup_to_external(backup_path, server_id, backup_name):
             return False, f"FTP upload failed: {e}"
 
     return False, f"Unknown external storage type: {storage_type}"
+
+
+# Scratch directory _job_restore unpacks into, inside the server's own directory
+# so the swap is a rename. Never part of a backup.
+RESTORE_STAGING_PREFIX = '.mserver-restore-'
+
+
+def _iter_backup_files(server_path):
+    """Yield every regular file under server_path that belongs in a backup."""
+    for root, dirs, files in os.walk(server_path):
+        dirs[:] = [d for d in dirs if not d.startswith(RESTORE_STAGING_PREFIX)]
+        for name in files:
+            path = Path(root) / name
+            if path == Path(server_path) / 'backup_manifest.json':
+                continue  # left by an earlier restore; the archive gets its own
+            try:
+                # Regular files only: opening a FIFO would block forever.
+                if stat.S_ISREG(path.stat().st_mode):
+                    yield path
+            except OSError:
+                continue  # deleted since os.walk listed it, or a dangling symlink
+
+
+def unused_backup_name(backup_dir, name):
+    """name, or name with -2, -3, … before .zip if there is such a backup
+    already. Names are stamped to the second, and a second backup within it
+    would replace the first, along with what a rollback point relies on."""
+    stem, number = name.removesuffix('.zip'), 2
+    while (Path(backup_dir) / name).exists():
+        name = f'{stem}-{number}.zip'
+        number += 1
+    return name
+
+
+def write_server_backup(server_path, backup_path, compression_level=6, on_file=None):
+    """
+    Archive a whole server directory into backup_path. The one writer behind
+    manual, scheduled and pre-version-change backups.
+
+    Args:
+        server_path: Directory to archive.
+        backup_path: Final .zip path.
+        compression_level: Deflate level, clamped to 0-9.
+        on_file: Optional callback(index, total) run before each file; it may
+            raise (e.g. JobCancelled) to abandon the backup.
+
+    Returns:
+        (size, checksum) of the finished, verified archive. Raises if the
+        archive cannot be written or does not read back cleanly.
+
+    Side effects:
+        Writes to '<name>.partial' and renames it into place only once it has
+        verified, so a failed, cancelled or interrupted backup never appears in
+        the backup list as if it were usable. Files that vanish while the
+        archive is being written (a live server rotating logs) are skipped.
+    """
+    server_path, backup_path = Path(server_path), Path(backup_path)
+    level = max(0, min(9, int(compression_level)))
+    partial = backup_path.with_name(backup_path.name + '.partial')
+    try:
+        files = list(_iter_backup_files(server_path))
+        written = 0
+        # strict_timestamps=False: a file dated before 1980 would otherwise
+        # abort the whole backup.
+        with zipfile.ZipFile(partial, 'w', zipfile.ZIP_DEFLATED, compresslevel=level,
+                             strict_timestamps=False) as zipf:
+            for i, path in enumerate(files):
+                if on_file:
+                    on_file(i, len(files))
+                try:
+                    zipf.write(path, path.relative_to(server_path))
+                    written += 1
+                except FileNotFoundError:
+                    continue
+            zipf.writestr('backup_manifest.json', json.dumps({
+                'type': 'full',
+                'created': datetime.now().strftime('%Y-%m-%dT%H-%M-%S'),
+                'file_count': written,
+            }, indent=2))
+        size = partial.stat().st_size
+        ok, checksum, error = verify_backup_file(partial, final_name=backup_path.name)
+        if not ok:
+            raise Exception(f'The backup did not verify: {error}')
+        os.replace(partial, backup_path)
+        return size, checksum
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        if not backup_path.exists():
+            backup_path.with_suffix('.sha256').unlink(missing_ok=True)
+        raise
+
+
+# ==================== Cron Expressions ====================
+
+_CRON_DAY_NAMES = ('sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat')
+
+
+def _cron_weekday_field(field):
+    """
+    Translate a cron day-of-week field into one APScheduler reads the same way.
+
+    Cron counts from Sunday (0, with 7 as a second Sunday); APScheduler counts
+    from Monday and rejects 7, so passing the field through unchanged ran every
+    numeric weekday a day late. The result names the days, which both agree on.
+    """
+    def number(token):
+        token = token.strip().lower()
+        if token in _CRON_DAY_NAMES:
+            return _CRON_DAY_NAMES.index(token)
+        if token.isdigit() and int(token) <= 7:
+            return int(token)
+        raise ValueError(f"'{token}' is not a day of the week (0-7 or sun-sat)")
+
+    days = set()
+    for part in field.split(','):
+        span, slash, step = part.partition('/')
+        if slash and not (step.isdigit() and int(step) > 0):
+            raise ValueError(f"'{part}' has an invalid step")
+        step = int(step) if slash else 1
+        if span == '*':
+            start, end = 0, 6
+        elif '-' in span:
+            low, high = span.split('-', 1)
+            start, end = number(low), number(high)
+            if end < start:
+                end += 7  # fri-mon wraps over the weekend
+        else:
+            start = number(span)
+            end = 6 if slash else start
+        days.update(d % 7 for d in range(start, end + 1, step))
+    if len(days) == 7:
+        return '*'
+    return ','.join(_CRON_DAY_NAMES[d] for d in sorted(days))
+
+
+def cron_trigger(expression):
+    """
+    Build a CronTrigger from a standard 5-field cron expression.
+
+    Raises ValueError with a message fit to show the user when the expression
+    is malformed. Every user-supplied expression goes through here, so all
+    three schedulers accept, reject and interpret the same things.
+    """
+    parts = str(expression or '').split()
+    if len(parts) != 5:
+        raise ValueError('A cron expression needs 5 fields: minute hour day month weekday')
+    try:
+        return CronTrigger(minute=parts[0], hour=parts[1], day=parts[2], month=parts[3],
+                           day_of_week=_cron_weekday_field(parts[4]))
+    except ValueError as e:
+        raise ValueError(f'Invalid cron expression: {e}')
+
+
+def _int_in_range(value, low, high, label):
+    """value as an int within [low, high], or ValueError naming the field."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = None
+    if number is None or isinstance(value, bool) or not low <= number <= high:
+        raise ValueError(f'{label} must be a number between {low} and {high}')
+    return number
 
 
 # ==================== Backup Scheduler ====================
@@ -1484,45 +1673,47 @@ class BackupScheduler:
             'SELECT * FROM backup_schedules WHERE enabled=1'
         ).fetchall()
         for row in rows:
-            self._add_job(row['server_id'], self._row_to_schedule_dict(row))
+            # This runs while server.py is being imported: one unusable row must
+            # not stop the whole panel from booting.
+            try:
+                self._add_job(row['server_id'], self._row_to_schedule_dict(row))
+            except Exception as e:
+                print(f"[Scheduler] Ignoring invalid backup schedule for {row['server_id']}: {e}")
 
     # ── APScheduler job management ────────────────────────────────────────────
 
     def _add_job(self, server_id, schedule):
         """Add (or replace) the APScheduler cron job for a server's backup schedule."""
         job_id = f"backup_{server_id}"
+        trigger = self._build_trigger(schedule)
         try:
             self.scheduler.remove_job(job_id)
         except Exception:
             pass
-
-        schedule_type = schedule.get('type', 'daily')
-        hour   = schedule.get('hour', 3)
-        minute = schedule.get('minute', 0)
-
-        if schedule_type == 'hourly':
-            trigger = CronTrigger(minute=minute)
-        elif schedule_type == 'daily':
-            trigger = CronTrigger(hour=hour, minute=minute)
-        elif schedule_type == 'weekly':
-            trigger = CronTrigger(day_of_week=schedule.get('dayOfWeek', 0),
-                                  hour=hour, minute=minute)
-        elif schedule_type == 'custom':
-            parts = schedule.get('cron', '0 3 * * *').split()
-            if len(parts) == 5:
-                trigger = CronTrigger(minute=parts[0], hour=parts[1],
-                                      day=parts[2], month=parts[3],
-                                      day_of_week=parts[4])
-            else:
-                trigger = CronTrigger(hour=3, minute=0)
-        else:
-            trigger = CronTrigger(hour=hour, minute=minute)
 
         self.scheduler.add_job(
             self._execute_backup, trigger,
             args=[server_id], id=job_id,
             replace_existing=True, max_instances=1
         )
+
+    @staticmethod
+    def _build_trigger(schedule):
+        """The CronTrigger for a schedule dict; ValueError if it is not valid."""
+        schedule_type = schedule.get('type', 'daily')
+        if schedule_type == 'custom':
+            return cron_trigger(schedule.get('cron'))
+        if schedule_type not in ('hourly', 'daily', 'weekly'):
+            raise ValueError('Schedule type must be hourly, daily, weekly or custom')
+        minute = _int_in_range(schedule.get('minute', 0), 0, 59, 'Minute')
+        if schedule_type == 'hourly':
+            return CronTrigger(minute=minute)
+        hour = _int_in_range(schedule.get('hour', 3), 0, 23, 'Hour')
+        if schedule_type == 'daily':
+            return CronTrigger(hour=hour, minute=minute)
+        # 0 = Monday, matching both the UI's day list and APScheduler.
+        day = _int_in_range(schedule.get('dayOfWeek', 0), 0, 6, 'Day of week')
+        return CronTrigger(day_of_week=day, hour=hour, minute=minute)
 
     # ── Backup execution ──────────────────────────────────────────────────────
 
@@ -1542,23 +1733,32 @@ class BackupScheduler:
         Side effects (in order):
             - Fires the 'backup_start' in-game message event.
             - If the server is running and the schedule's stopServer is set
-              (the default), warns players over three 10s intervals, stops
-              the server, waits up to 60s and kills it if it has not exited.
-              With stopServer=False the server keeps running and the archive
-              may be inconsistent.
-            - Writes backups/<server_id>/scheduled-backup-<ts>.zip: the whole
-              server directory at the schedule's compressionLevel (0-9,
-              default 6) plus a backup_manifest.json member.
-            - Verifies the archive (checksum), then attempts the configured
-              external upload; both only warn on failure.
+              (the default), warns players over three 10s intervals, then
+              stops the server and waits for it to exit. With
+              stopServer=False the server keeps running and the archive may
+              be inconsistent.
+            - Holds the server's job lock throughout, so it never overlaps a
+              manual backup, restore or delete of the same server.
+            - Writes backups/<server_id>/scheduled-backup-<ts>.zip via
+              write_server_backup(). An archive that does not verify is a
+              failed backup: it is discarded and nothing is pruned.
+            - Attempts the configured external upload; only warns on failure.
             - Logs a backup_events row, and prunes old backups when the app
               setting autoDeleteExpiredBackups is on.
-            - Restarts the server if it stopped it and restartAfter is set.
+            - Restarts the server if it stopped it and restartAfter is set —
+              whether or not the backup succeeded.
             - Emits 'backup_completed' (or 'backup_failed') to the
               server_<id> Socket.IO room and dispatches the
               'backup_complete' / 'backup_failure' notification off-thread.
         """
         print(f"[Scheduler] Starting scheduled backup for server: {server_id}")
+        with job_manager.server_lock(server_id):
+            self._run_scheduled_backup(server_id)
+
+    def _run_scheduled_backup(self, server_id):
+        """Body of _execute_backup(), run while holding the server's job lock."""
+        schedule = self.get_schedule(server_id) or {}
+        was_running = False
         try:
             server_config = server_manager.get_server_config(server_id)
             if not server_config:
@@ -1575,62 +1775,38 @@ class BackupScheduler:
                 print(f"[Scheduler] Server path not found for {server_id}")
                 return
 
-            schedule = self.get_schedule(server_id) or {}
-            was_running = False
             instance = server_manager.servers.get(server_id)
-
-            if instance and instance.is_running():
-                if schedule.get('stopServer', True):
-                    print(f"[Scheduler] Stopping server {server_id} for backup")
-                    was_running = True
-                    server_manager.send_command(server_id, "say [Backup] Server will restart in 30 seconds for scheduled backup!")
-                    time.sleep(10)
-                    server_manager.send_command(server_id, "say [Backup] Server restarting in 20 seconds...")
-                    time.sleep(10)
-                    server_manager.send_command(server_id, "say [Backup] Server restarting in 10 seconds...")
-                    time.sleep(10)
-                    server_manager.stop_server(server_id)
-                    for _ in range(60):
-                        if server_id not in server_manager.servers or not server_manager.servers[server_id].is_running():
-                            break
-                        time.sleep(1)
-                    if server_id in server_manager.servers and server_manager.servers[server_id].is_running():
-                        server_manager.kill_server(server_id)
-                        time.sleep(2)
-                else:
-                    print(f"[Scheduler] Server {server_id} is running, backup may be inconsistent (stopServer=False)")
+            running = instance is not None and instance.is_running()
+            if running and schedule.get('stopServer', True):
+                print(f"[Scheduler] Stopping server {server_id} for backup")
+                server_manager.send_command(server_id, "say [Backup] Server will restart in 30 seconds for scheduled backup!")
+                time.sleep(10)
+                server_manager.send_command(server_id, "say [Backup] Server restarting in 20 seconds...")
+                time.sleep(10)
+                server_manager.send_command(server_id, "say [Backup] Server restarting in 10 seconds...")
+                time.sleep(10)
+                was_running = True
+                running = False
+            elif running:
+                print(f"[Scheduler] Server {server_id} is running, backup may be inconsistent (stopServer=False)")
 
             backup_dir = BACKUPS_DIR / server_id
             backup_dir.mkdir(parents=True, exist_ok=True)
 
             timestamp         = datetime.now().strftime('%Y-%m-%dT%H-%M-%S')
-            compression_level = max(0, min(9, int(schedule.get('compressionLevel', 6))))
+            compression_level = schedule.get('compressionLevel', 6)
             backup_name       = f'scheduled-backup-{timestamp}.zip'
             backup_path       = backup_dir / backup_name
 
             print(f"[Scheduler] Creating full backup: {backup_name}")
-            included_files = []
-            with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED,
-                                 compresslevel=compression_level) as zipf:
-                for root, dirs, files in os.walk(server_path):
-                    for file in files:
-                        file_path = Path(root) / file
-                        arcname   = file_path.relative_to(server_path)
-                        zipf.write(file_path, arcname)
-                        included_files.append(str(arcname))
-                manifest = {
-                    'type': 'full',
-                    'created': timestamp,
-                    'file_count': len(included_files)
-                }
-                zipf.writestr('backup_manifest.json', json.dumps(manifest, indent=2))
-
-            size = backup_path.stat().st_size
+            if running:
+                size, checksum = write_server_backup(server_path, backup_path, compression_level)
+            else:
+                with server_manager.maintenance(server_id, 'a scheduled backup'):
+                    if was_running:
+                        server_manager.stop_and_wait(server_id)
+                    size, checksum = write_server_backup(server_path, backup_path, compression_level)
             print(f"[Scheduler] Backup created: {backup_name} ({size} bytes)")
-
-            ok, checksum, verify_err = verify_backup_file(backup_path)
-            if not ok:
-                print(f"[Scheduler] Backup verification warning: {verify_err}")
 
             ext_ok, ext_msg = upload_backup_to_external(backup_path, server_id, backup_name)
             if not ext_ok:
@@ -1647,16 +1823,12 @@ class BackupScheduler:
             if settings_manager.get_app_settings().get('autoDeleteExpiredBackups', False):
                 self._cleanup_old_backups(server_id)
 
-            if was_running and schedule.get('restartAfter', True):
-                print(f"[Scheduler] Restarting server {server_id}")
-                server_manager.start_server(server_id)
-
             socketio.emit('backup_completed', {
                 'serverId': server_id,
                 'backup':   backup_name,
                 'size':     size,
                 'scheduled': True,
-                'verified':  ok,
+                'verified':  True,
                 'checksum':  checksum,
             }, to=f'server_{server_id}', namespace='/')
 
@@ -1693,6 +1865,12 @@ class BackupScheduler:
                 args=('backup_failure', {'serverId': server_id, 'serverName': _fail_name, 'error': str(e)}),
                 daemon=True
             ).start()
+        finally:
+            if was_running and schedule.get('restartAfter', True):
+                print(f"[Scheduler] Restarting server {server_id}")
+                started, message = server_manager.start_server(server_id)
+                if not started:
+                    print(f"[Scheduler] Could not restart {server_id}: {message}")
 
     # ── Backup event log ──────────────────────────────────────────────────────
 
@@ -1783,7 +1961,17 @@ class BackupScheduler:
     # ── Schedule CRUD ─────────────────────────────────────────────────────────
 
     def set_schedule(self, server_id, schedule_config):
-        """Upsert a backup schedule for a server."""
+        """Upsert a backup schedule for a server. Raises ValueError, with
+        nothing saved, if the schedule is not one that can be run."""
+        self._build_trigger(schedule_config)
+        level = _int_in_range(schedule_config.get('compressionLevel', 6), 0, 9, 'Compression level')
+        # Hour, minute and weekday are only validated above for the types that
+        # use them; store in-range values for the rest.
+        def _stored(key, default, high):
+            try:
+                return max(0, min(high, int(schedule_config.get(key, default))))
+            except (TypeError, ValueError):
+                return default
         conn = get_db()
         conn.execute(
             '''INSERT OR REPLACE INTO backup_schedules
@@ -1793,11 +1981,11 @@ class BackupScheduler:
             (server_id,
              1 if schedule_config.get('enabled', True) else 0,
              schedule_config.get('type', 'daily'),
-             int(schedule_config.get('hour', 3)),
-             int(schedule_config.get('minute', 0)),
-             int(schedule_config.get('dayOfWeek', 0)),
-             schedule_config.get('cron', ''),
-             int(schedule_config.get('compressionLevel', 6)),
+             _stored('hour', 3, 23),
+             _stored('minute', 0, 59),
+             _stored('dayOfWeek', 0, 6),
+             str(schedule_config.get('cron') or ''),
+             level,
              1 if schedule_config.get('stopServer', True) else 0,
              1 if schedule_config.get('restartAfter', True) else 0)
         )
@@ -1896,17 +2084,11 @@ class TaskScheduler:
         except Exception:
             pass
         try:
-            parts = cron_expr.split()
-            if len(parts) == 5:
-                trigger = CronTrigger(
-                    minute=parts[0], hour=parts[1],
-                    day=parts[2], month=parts[3], day_of_week=parts[4]
-                )
-                self.scheduler.add_job(
-                    self._execute_task, trigger=trigger,
-                    id=job_id, args=[server_id, task_id]
-                )
-                print(f"[TaskScheduler] Added job {job_id}: {cron_expr}")
+            self.scheduler.add_job(
+                self._execute_task, trigger=cron_trigger(cron_expr),
+                id=job_id, args=[server_id, task_id]
+            )
+            print(f"[TaskScheduler] Added job {job_id}: {cron_expr}")
         except Exception as e:
             print(f"[TaskScheduler] Failed to add job {job_id}: {e}")
 
@@ -1987,8 +2169,11 @@ class TaskScheduler:
         """
         try:
             if not self._is_server_running(server_id):
-                self.server_manager.start_server(server_id)
-                print(f"[TaskScheduler] Started server {server_id}")
+                started, message = self.server_manager.start_server(server_id)
+                if started:
+                    print(f"[TaskScheduler] Started server {server_id}")
+                else:
+                    print(f"[TaskScheduler] Failed to start server {server_id}: {message}")
             else:
                 print(f"[TaskScheduler] Server {server_id} is already running")
         except Exception as e:
@@ -2027,22 +2212,20 @@ class TaskScheduler:
             None; exceptions are caught and printed.
 
         Side effects:
-            Stops the server, waits up to 60s for the process to exit plus a 3s
-            settle, then starts it again. If it has still not exited after that
-            wait the start is attempted anyway — which can fail on the port still
-            being held. A server that was already stopped is simply started.
+            Stops the server, waits for the process to exit plus a 3s settle,
+            then starts it again. A server that was already stopped is simply
+            started.
         """
         try:
             if self._is_server_running(server_id):
                 print(f"[TaskScheduler] Rebooting server {server_id}...")
-                self.server_manager.stop_server(server_id)
-                waited = 0
-                while self._is_server_running(server_id) and waited < 60:
-                    time.sleep(1)
-                    waited += 1
+                self.server_manager.stop_and_wait(server_id)
                 time.sleep(3)
-            self.server_manager.start_server(server_id)
-            print(f"[TaskScheduler] Server {server_id} rebooted successfully")
+            started, message = self.server_manager.start_server(server_id)
+            if started:
+                print(f"[TaskScheduler] Server {server_id} rebooted successfully")
+            else:
+                print(f"[TaskScheduler] Failed to restart server {server_id}: {message}")
         except Exception as e:
             print(f"[TaskScheduler] Failed to reboot server {server_id}: {e}")
 
@@ -2263,16 +2446,10 @@ class MessageScheduler:
         if not cron_expr:
             return
         try:
-            parts = cron_expr.split()
-            if len(parts) == 5:
-                trigger = CronTrigger(
-                    minute=parts[0], hour=parts[1],
-                    day=parts[2], month=parts[3], day_of_week=parts[4]
-                )
-                self.scheduler.add_job(
-                    self._execute_message, trigger=trigger,
-                    id=job_id, args=[server_id, msg_id]
-                )
+            self.scheduler.add_job(
+                self._execute_message, trigger=cron_trigger(cron_expr),
+                id=job_id, args=[server_id, msg_id]
+            )
         except Exception as e:
             print(f"[MessageScheduler] Failed to add cron job {job_id}: {e}")
 
@@ -2887,6 +3064,9 @@ class GroupManager:
             if group_id == 'builtin-admin':
                 permissions = list(set(permissions) | {'*'})
             valid_perms = [p for p in permissions if p in self.ALL_PERMISSIONS or p.endswith('.*') or p == '*']
+            if '*' not in valid_perms and self._leaves_no_admin(group_id):
+                conn.rollback()
+                return False, 'This would leave the panel without an administrator'
             conn.execute('UPDATE groups SET permissions=? WHERE id=?',
                          (json.dumps(valid_perms), group_id))
         if is_default is not None and is_default:
@@ -2924,6 +3104,8 @@ class GroupManager:
         default_id = self.get_default_group_id()
         if default_id == group_id:
             return False, 'Cannot delete the default group'
+        if self._leaves_no_admin(group_id):
+            return False, 'This would leave the panel without an administrator'
         conn.execute('UPDATE users SET group_id=? WHERE group_id=?',
                      (default_id, group_id))
         conn.execute('DELETE FROM groups WHERE id=?', (group_id,))
@@ -2941,6 +3123,21 @@ class GroupManager:
             if g.get('isDefault'):
                 return gid
         return 'builtin-user'
+
+    def get_admin_group_ids(self):
+        """Ids of every group holding '*': the built-in one and any an
+        administrator made."""
+        self._ensure_cache()
+        return [gid for gid in self._cache if self.is_admin_group(gid)]
+
+    def _leaves_no_admin(self, group_id):
+        """True if this admin group's members are the only usable admins, so
+        that demoting or deleting it would lock everyone out."""
+        others = [gid for gid in self.get_admin_group_ids() if gid != group_id]
+        marks = ','.join('?' * len(others))
+        return self.is_admin_group(group_id) and not get_db().execute(
+            f'SELECT 1 FROM users WHERE group_id IN ({marks}) AND account_disabled=0 '
+            'AND approved=1 AND is_anti_lockout=0', others).fetchone()
 
     def get_admin_group_id(self):
         """Id of the built-in admin group. Fixed, not looked up."""
@@ -3197,19 +3394,34 @@ class UserManager:
 
     def needs_setup(self):
         """True on a clean install: no real (non-anti-lockout) admin has ever been
-        created. Used to gate the first-run setup flow. Note this is False during a
-        lockout (real admins exist but are disabled) — that case uses the hidden
-        admin for recovery, NOT the unauthenticated setup endpoint."""
-        return self._count_real_admins() == 0
+        created. Used to gate the first-run setup flow, which is open to anyone
+        who can reach the panel — so once an admin has existed it stays False,
+        even if every admin is later disabled or deleted. Those cases use the
+        hidden admin for recovery."""
+        if self._count_real_admins() > 0:
+            self._mark_setup_complete()
+            return False
+        return not self._setup_was_completed()
 
-    def _count_real_admins(self):
-        """Count admin-group accounts that are not the hidden anti-lockout account, in any
-        state (enabled or disabled, approved or not)."""
-        row = get_db().execute(
-            "SELECT COUNT(*) FROM users WHERE group_id=? AND is_anti_lockout=0",
-            (group_manager.get_admin_group_id(),)
-        ).fetchone()
-        return row[0]
+    def _setup_was_completed(self):
+        return get_db().execute(
+            "SELECT 1 FROM db_meta WHERE key='setup_completed'").fetchone() is not None
+
+    def _mark_setup_complete(self):
+        if not self._setup_was_completed():
+            conn = get_db()
+            conn.execute("INSERT OR REPLACE INTO db_meta (key, value) VALUES ('setup_completed', '1')")
+            conn.commit()
+
+    def _count_real_admins(self, usable_only=False):
+        """Count members of any admin group other than the hidden anti-lockout
+        account, in any state or only those able to log in."""
+        groups = group_manager.get_admin_group_ids()
+        marks = ','.join('?' * len(groups))
+        usable = ' AND account_disabled=0 AND approved=1' if usable_only else ''
+        return get_db().execute(
+            f'SELECT COUNT(*) FROM users WHERE group_id IN ({marks}) AND is_anti_lockout=0{usable}',
+            groups).fetchone()[0]
 
     def _get_anti_lockout_id(self):
         row = get_db().execute('SELECT id FROM users WHERE is_anti_lockout=1').fetchone()
@@ -3355,7 +3567,7 @@ class UserManager:
             notification_manager.notify_admins(
                 'approval_request', 'User registration — approval needed',
                 f'{username} has registered and is awaiting approval.',
-                link='/settings#approvals',
+                link='/settings.html#approvals',
                 ref_type='user', ref_id=user_id)
 
         if require_approval:
@@ -3512,12 +3724,7 @@ class UserManager:
 
     def _has_active_admin(self):
         """Return True if at least one non-disabled, approved, non-anti-lockout admin exists."""
-        row = get_db().execute(
-            '''SELECT COUNT(*) FROM users
-               WHERE group_id=? AND account_disabled=0 AND approved=1 AND is_anti_lockout=0''',
-            (group_manager.get_admin_group_id(),)
-        ).fetchone()
-        return row[0] > 0
+        return self._count_real_admins(usable_only=True) > 0
 
     def _check_anti_lockout(self):
         """If no real admin can currently log in, activate the hidden admin.
@@ -3821,6 +4028,11 @@ admin account has been ENABLED:
                 self._last_totp_step[user_id] = matched_step
         return True
 
+    def is_login_blocked(self, user_id):
+        """True if the account is locked or disabled right now, or is gone."""
+        row = get_db().execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
+        return row is None or self._is_locked(row)
+
     def record_mfa_failure(self, user_id):
         """Count a wrong MFA/recovery code like a wrong password.
 
@@ -4031,8 +4243,7 @@ class NotificationManager:
         """
         conn = get_db()
         admin_gids = [g['id'] for g in group_manager.get_all_groups()
-                      if '*' in g.get('permissions', [])
-                      or 'panel.approvals.manage' in g.get('permissions', [])]
+                      if group_manager.has_permission(g['id'], 'panel.approvals.manage')]
         if not admin_gids:
             return []
         placeholders = ','.join(['?'] * len(admin_gids))
@@ -4163,7 +4374,8 @@ POLICY_ACTION_LABELS = {
     'serverLifecycle':    'Server Start/Stop/Restart',
     'backupCreate':       'Backup Creation',
     'backupDelete':       'Backup Deletion',
-    'fileUpload':         'File Upload',
+    'backupRestore':      'Backup Restore',
+    'fileUpload':         'File Change',
     'modManagement':      'Mod Management',
     'playerManagement':   'Player Management',
 }
@@ -4171,19 +4383,20 @@ POLICY_ACTION_LABELS = {
 class PendingActionManager:
     """Manages actions that require admin approval before execution."""
 
-    def create(self, action_type, user_id, payload, target_id=None):
+    def create(self, action_type, user_id, payload, target_id=None, action_id=None):
         """
         Queue an action for admin approval instead of running it.
 
         Called by check_action_policy() when the policy for the action type is
-        'require_approval'. The work itself is not stored — only enough to replay
-        it later via _execute_approved_action().
+        'require_approval', after _hold_request() has stored the request
+        itself under the same id.
 
         Args:
             action_type: Policy key, e.g. 'serverDelete' or 'playerManagement'.
             user_id: The requester, notified when the action is reviewed.
-            payload: Everything the replay will need, JSON-encoded into the row.
+            payload: What the approver is shown, JSON-encoded into the row.
             target_id: Usually the server the action applies to.
+            action_id: Id the request is held under.
 
         Returns:
             The new pending action's id, returned to the caller as 'pendingId'.
@@ -4193,7 +4406,7 @@ class PendingActionManager:
             notifies every admin with an 'approval_request' linking to the
             approvals tab. Nothing is executed here.
         """
-        action_id = str(uuid.uuid4())
+        action_id = action_id or str(uuid.uuid4())
         conn = get_db()
         conn.execute(
             '''INSERT INTO pending_actions
@@ -4211,7 +4424,7 @@ class PendingActionManager:
             'approval_request',
             f'{label} — approval needed',
             f'{username} has requested: {label}',
-            link='/settings#approvals',
+            link='/settings.html#approvals',
             ref_type='pending_action', ref_id=action_id
         )
         return action_id
@@ -4233,7 +4446,7 @@ class PendingActionManager:
 
     def approve(self, action_id, admin_id, note=None):
         """
-        Approve a queued action and hand it back to the caller to execute.
+        Claim a queued action and hand it back to the caller to execute.
 
         Args:
             action_id: The action to approve.
@@ -4247,11 +4460,9 @@ class PendingActionManager:
             whatever it gets back and must not do so twice (issue #92).
 
         Side effects:
-            Flips the row to 'approved' with the reviewer and timestamp, commits,
-            notifies the requester, and dismisses the outstanding approval-request
-            notifications for this action across every admin who received one.
-            Does NOT execute the action — the route calls
-            _execute_approved_action() with the returned dict.
+            Flips the row to 'approved' with the reviewer and timestamp, and
+            commits. Nobody is told yet: the route executes the action and then
+            calls finish_approval(), or reopen() if it could not be done.
         """
         conn = get_db()
         now = datetime.now(timezone.utc).isoformat()
@@ -4269,18 +4480,31 @@ class PendingActionManager:
         if cur.rowcount == 0:
             return None
 
-        action = self.get_by_id(action_id)
-        if not action:
-            return None
+        return self.get_by_id(action_id)
 
+    def reopen(self, action_id):
+        """Put an action that was approved but could not be done back in the
+        queue, so that it can be tried again or rejected."""
+        conn = get_db()
+        conn.execute(
+            '''UPDATE pending_actions
+               SET status='pending', reviewed_by=NULL, review_note=NULL, reviewed=NULL
+               WHERE id=? AND status='approved' ''', (action_id,))
+        conn.commit()
+
+    def finish_approval(self, action):
+        """Tell the requester that an approved action was done, and dismiss the
+        approval request for every admin who received one."""
+        action_id = action['id']
         label = POLICY_ACTION_LABELS.get(action['actionType'], action['actionType'])
+        # Before the notification below: it carries the same ref, so dismissing
+        # afterwards took the requester's answer away with the admins' request.
+        notification_manager.dismiss_by_ref('pending_action', action_id)
         notification_manager.create(
             action['userId'], 'action_approved',
             f'{label} approved',
             f'Your request for {label} has been approved.',
             ref_type='pending_action', ref_id=action_id)
-        notification_manager.dismiss_by_ref('pending_action', action_id)
-        return action
 
     def reject(self, action_id, admin_id, note=None):
         """
@@ -4325,11 +4549,11 @@ class PendingActionManager:
         msg = f'Your request for {label} has been rejected.'
         if note:
             msg += f' Reason: {note}'
+        notification_manager.dismiss_by_ref('pending_action', action_id)  # see approve()
         notification_manager.create(
             action['userId'], 'action_rejected',
             f'{label} rejected', msg,
             ref_type='pending_action', ref_id=action_id)
-        notification_manager.dismiss_by_ref('pending_action', action_id)
         return action
 
     @staticmethod
@@ -4354,15 +4578,166 @@ pending_action_manager = PendingActionManager()
 
 # ==================== Policy Check Helper ====================
 
+_POLICY_STRICTNESS = {'allow': 0, 'notify': 1, 'require_approval': 2}
+
+
+class HeldRequestsFull(Exception):
+    """Requests waiting for approval already use HELD_REQUESTS_MAX_GB."""
+
+
+@app.errorhandler(HeldRequestsFull)
+def _held_requests_full(e):
+    return api_error('Too much is waiting for approval already. Ask an admin to review '
+                     'the open requests, then try again.', 507)
+
+
+def _file_stamp(path):
+    """Identity of a file's current contents, or None if there is no file."""
+    try:
+        st = Path(path).stat()
+        return [st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+
+
+def _hold_request(action_id, user_id, replay_json=None, replaces=None):
+    """
+    Store the current request, uploaded files included, so that it can be run
+    again by _replay_held_request() once an admin approves it.
+
+    Args:
+        action_id: Pending action it belongs to; names the folder under
+            HELD_REQUESTS_DIR.
+        replay_json: Body to run it with instead of the one that was sent.
+        replaces: File the request overwrites as a whole. If that file changes
+            in the meantime the approval is refused, because running the
+            request would undo the change.
+
+    Raises HeldRequestsFull when the held requests take up too much space.
+    """
+    held_bytes = sum(f.stat().st_size for f in HELD_REQUESTS_DIR.rglob('*') if f.is_file())
+    if held_bytes + (request.content_length or 0) > HELD_REQUESTS_MAX_GB * 1024 ** 3:
+        raise HeldRequestsFull()
+
+    folder = HELD_REQUESTS_DIR / action_id
+    folder.mkdir(parents=True, mode=0o700)
+    try:
+        files = []
+        for i, (field, upload) in enumerate(request.files.items(multi=True)):
+            upload.stream.seek(0)
+            upload.save(str(folder / f'file{i}'))
+            files.append({'field': field, 'filename': upload.filename, 'stored': f'file{i}'})
+        (folder / 'request.json').write_text(json.dumps({
+            'userId': user_id,
+            'method': request.method,
+            'path': quote(request.path, safe='/'),
+            'query': request.query_string.decode('latin-1'),
+            'json': request.get_json(silent=True) if replay_json is None else replay_json,
+            'form': list(request.form.items(multi=True)),
+            'files': files,
+            'replaces': str(replaces) if replaces else None,
+            'replacesStamp': _file_stamp(replaces) if replaces else None,
+        }), encoding='utf-8')
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def _discard_held_request(action_id):
+    """Delete the stored request of an action that has been done or rejected."""
+    shutil.rmtree(HELD_REQUESTS_DIR / action_id, ignore_errors=True)
+
+
+def _replay_held_request(action):
+    """
+    Run a held request through its own route, as the user who made it.
+
+    Every check the route makes is made again, against the server as it is now:
+    the requester must still have access, and the route's own validation and
+    locking apply. Only the action policy (request_g.approved_replay) and the rate
+    limit are skipped.
+
+    Returns (done, result): the route's JSON body, or an error message.
+    """
+    folder = HELD_REQUESTS_DIR / action['id']
+    try:
+        held = json.loads((folder / 'request.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False, 'The stored request is missing. Ask the user to send it again.'
+
+    user = user_manager.get_user(held['userId'])
+    if (not user or not user.get('approved')
+            or (user.get('accountDisabled') and not user.get('disabledAt'))):
+        return False, 'The user who asked for this no longer has an active account.'
+    if held['replaces'] and _file_stamp(held['replaces']) != held['replacesStamp']:
+        return False, ('The file has changed since this was requested, and approving it would undo '
+                       'that change. Reject it and ask the user to make the edit again.')
+
+    uploads = []
+    # A context of its own, so that nothing here reaches the admin's session or request_g.
+    with app.app_context(), app.test_request_context(
+            held['path'], method=held['method'], query_string=held['query'], json=held['json']):
+        try:
+            for f in held['files']:
+                uploads.append((f['field'], FileStorage(
+                    stream=open(folder / f['stored'], 'rb'), filename=f['filename'], name=f['field'])))
+            request.form = ImmutableMultiDict([tuple(item) for item in held['form']])
+            request.files = ImmutableMultiDict(uploads)
+            _begin_session(held['userId'])
+            request_g.approved_replay = True
+            if request.routing_exception:
+                raise request.routing_exception
+            response = app.make_response(app.view_functions[request.endpoint](**request.view_args))
+            body = response.get_json(silent=True) or {}
+            done = response.status_code < 400 and body.get('success') is not False
+            return done, body if done else (body.get('error') or f'HTTP {response.status_code}')
+        except ServerBusy as e:
+            return False, str(e)
+        except Exception as e:
+            app.logger.exception(f'Approved action {action["id"]} failed')
+            return False, str(e)
+        finally:
+            for _field, upload in uploads:
+                upload.close()
+
+
+def _sweep_held_requests():
+    """Delete stored requests that no open action refers to any more."""
+    try:
+        open_ids = {a['id'] for a in pending_action_manager.get_pending()}
+        for folder in HELD_REQUESTS_DIR.iterdir():
+            # An hour's grace: the folder is written before its row, and an
+            # approval that is running right now is not 'pending'.
+            if folder.name not in open_ids and time.time() - folder.stat().st_mtime > 3600:
+                action = pending_action_manager.get_by_id(folder.name)
+                reviewed = action and action.get('reviewed')
+                if reviewed and datetime.now(timezone.utc) - datetime.fromisoformat(reviewed) < timedelta(hours=1):
+                    continue
+                shutil.rmtree(folder, ignore_errors=True)
+    except Exception as e:
+        print(f'[Approvals] Could not clean up held requests: {e}')
+
+
 def check_action_policy(action_type, user, payload, target_id=None,
-                        execute_fn=None, description=None):
+                        execute_fn=None, description=None,
+                        replay_json=None, replaces=None):
     """
     Enforce the action policy for non-admin users.
     Returns (result_dict, http_status_code).
     - 'allow': execute_fn() runs immediately.
     - 'notify': execute_fn() runs, admins are notified.
-    - 'require_approval': action is queued; admins are notified.
+    - 'require_approval': the request is held; admins are notified. Approving
+      it runs the same request again, which then passes this check.
+
+    action_type may be a tuple of policy keys, for something that more than one
+    of them governs: the strictest applies. payload is what the approver sees.
+    See _hold_request() for replay_json and replaces.
     """
+    if request_g.get('approved_replay'):
+        return execute_fn() if execute_fn else ({'allowed': True}, 200)
+
+    if not isinstance(action_type, str):
+        action_type = max(action_type, key=lambda t: _POLICY_STRICTNESS[settings_manager.get_policy(t)])
     is_admin = group_manager.is_admin_group(user.get('groupId'))
     policy = settings_manager.get_policy(action_type)
 
@@ -4387,13 +4762,79 @@ def check_action_policy(action_type, user, payload, target_id=None,
         return {'allowed': True}, 200
 
     # require_approval
-    pending_id = pending_action_manager.create(
-        action_type, user_id, payload, target_id=target_id)
+    pending_id = str(uuid.uuid4())
+    _hold_request(pending_id, user_id, replay_json=replay_json, replaces=replaces)
+    uploaded = [f for f in (HELD_REQUESTS_DIR / pending_id).glob('file*')]
+    if uploaded:
+        payload = {**payload, 'fileSize': sum(f.stat().st_size for f in uploaded)}
+    pending_action_manager.create(
+        action_type, user_id, {**payload, 'held': True}, target_id=target_id, action_id=pending_id)
     return {
         'pending': True,
         'pendingId': pending_id,
         'message': f'Your request for {label} has been submitted and is awaiting admin approval.'
     }, 202
+
+
+def _policy_gate(server_id, action_type, payload, description, **hold):
+    """
+    Apply the action policy to a per-server route before it does its work.
+
+    Args:
+        payload: What an approver is shown.
+        description: Completes "<username> … "<server>"." for admins who are
+            only notified, e.g. 'edited the properties of'.
+        hold: replay_json / replaces, see _hold_request().
+
+    Returns None if the route may go on, else the response to return.
+    """
+    _, user = get_current_user()
+    server_name = (server_manager.get_server_config(server_id) or {}).get('name', server_id)
+    result, status = check_action_policy(
+        action_type, user, {'serverId': server_id, 'serverName': server_name, **payload},
+        target_id=server_id,
+        description=f'{user.get("username", "Unknown")} {description} "{server_name}".', **hold)
+    return None if status == 200 else (jsonify(result), status)
+
+
+# Files in a server's own directory that have a policy of their own.
+_PLAYER_LIST_FILES = {
+    'ops.json', 'whitelist.json', 'banned-players.json', 'banned-ips.json',
+    'permissions.json', 'allowlist.json', '.mserver_bans.json', '.mserver_xuids.json',
+}
+_SERVER_SETUP_FILES = {
+    'server.properties', 'managed.conf', 'canned_commands.conf',
+    'server.jar', 'server.sh', 'bedrock_server',
+}
+
+
+def _file_policies(server_path, relative):
+    """
+    Policy keys that govern a file manager change to this path.
+
+    Always fileUpload, plus the key of whatever the file really is: otherwise
+    the file manager would be a way around the policy on mods, players or
+    server settings.
+    """
+    base = Path(server_path).resolve()
+    full = (base / relative).resolve()
+    parts = full.relative_to(base).parts
+    policies = ['fileUpload']
+    if not parts:
+        return policies
+    if parts[0] in ('mods', 'plugins') and (len(parts) == 1 or full.is_dir() or '.jar' in full.name.lower()):
+        policies.append('modManagement')
+    if parts[-1] in _PLAYER_LIST_FILES or 'playerdata' in parts or 'players' in parts:
+        policies.append('playerManagement')
+    if len(parts) == 1 and parts[0] in _SERVER_SETUP_FILES:
+        policies.append('serverEdit')
+    return tuple(policies)
+
+
+def _preview(text, limit=4000):
+    """Start of a text, for an approver to read."""
+    text = str(text)
+    return text if len(text) <= limit else f'{text[:limit]}\n… ({len(text) - limit} more characters)'
 
 
 # ==================== Authentication Decorators ====================
@@ -5182,6 +5623,72 @@ class ServerManager:
         # Ids of duplicated servers whose files are still being copied in by a
         # duplicate_server job; start_server() refuses them until it finishes.
         self.copying = set()
+        # server_id -> what is being done to its files right now (a backup, a
+        # restore, ...). start_server() refuses these; see maintenance().
+        self._maintenance = {}
+        # Crashed servers waiting out the auto-restart delay. Stopping one
+        # removes it, which cancels the restart.
+        self.pending_restarts = set()
+        # Set once the panel is shutting down, so nothing starts behind it.
+        self.shutting_down = False
+
+    def status_of(self, server_id):
+        """
+        A server's status for the UI.
+
+        Its ServerStatus value, or 'restarting' for one that crashed and is
+        waiting out the delay before its automatic restart. That is no state of
+        the process (there is none), but the operator has to see it to be able
+        to cancel it with Stop.
+        """
+        instance = self.servers.get(server_id)
+        if server_id in self.pending_restarts and not (instance and instance.is_running()):
+            return 'restarting'
+        return instance.get_status().value if instance else ServerStatus.STOPPED.value
+
+    def broadcast_status(self, server_id):
+        """Push status_of() to everyone watching this server."""
+        instance = self.servers.get(server_id)
+        socketio.emit('message', {
+            'type': 'status', 'serverId': server_id, 'status': self.status_of(server_id),
+            'running': bool(instance and instance.is_running()),
+        }, to=f'server_{server_id}', namespace='/')
+
+    @contextmanager
+    def maintenance(self, server_id, reason):
+        """
+        Keep a server from being started while its files are worked on.
+
+        reason completes "…while <reason> is in progress" for the user. Callers
+        restart the server, if they stopped it, after leaving the block. Holds
+        for one caller at a time: the server's job lock is what serialises them.
+        """
+        with self.lock:
+            self._maintenance[server_id] = reason
+        try:
+            yield
+        finally:
+            with self.lock:
+                self._maintenance.pop(server_id, None)
+
+    def stop_and_wait(self, server_id, timeout=None):
+        """
+        Stop a running server and block until its process has exited.
+
+        stop_server() only sends `stop` and returns; anything about to read,
+        replace or delete the server's files needs the process gone first.
+        Kills it if it outlives the timeout (default: a little longer than
+        STOP_TIMEOUT_SECONDS, after which stop() kills it itself).
+        """
+        instance = self.servers.get(server_id)
+        if not instance or not instance.is_running():
+            return
+        self.stop_server(server_id)
+        deadline = time.time() + (timeout or STOP_TIMEOUT_SECONDS + 5)
+        while instance.is_running() and time.time() < deadline:
+            time.sleep(0.5)
+        if instance.is_running():
+            instance.kill()
 
     # ── Internal row → dict helper ────────────────────────────────────────────
 
@@ -5240,7 +5747,7 @@ class ServerManager:
 
             instance = self.servers.get(server_id)
             is_running = instance is not None and instance.is_running()
-            status = instance.get_status().value if instance else ServerStatus.STOPPED.value
+            status = self.status_of(server_id)
 
             port = self.get_server_port(server_id)
 
@@ -5300,7 +5807,11 @@ class ServerManager:
         return result.rowcount > 0
 
     def reject_server(self, server_id):
-        """Reject (delete) a pending server."""
+        """Reject (delete) a pending server. False if there is no such server
+        or it has already been approved — those go through the delete route."""
+        config = self.get_server_config(server_id)
+        if not config or config['approved']:
+            return False
         return self.delete_server(server_id)
 
     def create_server(self, name, server_path='', executable='server.jar',
@@ -5393,6 +5904,13 @@ class ServerManager:
             conn.commit()
 
         server_config = self.get_server_config(server_id)
+        # What the panel itself does about a crash or an overrun applies to a
+        # running server at once; the caps are part of how it was launched.
+        instance = self.servers.get(server_id)
+        if instance is not None:
+            instance.auto_restart = server_config['autoRestart']
+            instance.restart_attempts = server_config['restartAttempts']
+            instance.limit_action = server_config['limitAction']
         server_dir = Path(server_config.get('serverPath', ''))
         managed_conf_path = server_dir / 'managed.conf'
         if managed_conf_path.exists():
@@ -5407,34 +5925,53 @@ class ServerManager:
         return True
 
     def delete_server(self, server_id, delete_files=False):
-        """Delete a server configuration (and optionally its files)."""
-        if server_id in self.servers:
-            self.stop_server(server_id)
+        """
+        Delete a server configuration (and optionally its files).
 
-        row = get_db().execute(
-            'SELECT server_path FROM servers WHERE id=?', (server_id,)
-        ).fetchone()
-        if row is None:
+        Returns False for an unknown server. Raises if deleteFiles was asked
+        for and the directory could not be removed; the row is kept then, so
+        the server stays visible and the delete can be retried.
+
+        Side effects:
+            Stops the server and waits for it to exit first — a server still
+            saving would recreate files behind the delete. Also drops its
+            in-memory schedules; the rows behind them go with the server's.
+        """
+        config = self.get_server_config(server_id)
+        if config is None:
             return False
 
-        server_path = Path(row['server_path'])
-        if delete_files:
-            if server_path.exists():
+        self.pending_restarts.discard(server_id)
+        with self.maintenance(server_id, 'its deletion'):
+            self.stop_and_wait(server_id)
+            self.servers.pop(server_id, None)
+
+            server_path = Path(config['serverPath'])
+            if delete_files:
+                if server_path.exists():
+                    try:
+                        shutil.rmtree(server_path)
+                    except OSError as e:
+                        raise Exception(f'Could not delete the server files: {e}')
+            else:
                 try:
-                    shutil.rmtree(server_path)
-                except Exception as e:
-                    print(f"Error deleting server files: {e}")
-        else:
-            managed_conf = server_path / 'managed.conf'
-            if managed_conf.exists():
-                try:
-                    managed_conf.unlink()
-                except Exception as e:
+                    (server_path / 'managed.conf').unlink(missing_ok=True)
+                except OSError as e:
                     print(f"Error removing managed.conf: {e}")
 
-        conn = get_db()
-        conn.execute('DELETE FROM servers WHERE id=?', (server_id,))
-        conn.commit()
+            conn = get_db()
+            conn.execute('DELETE FROM servers WHERE id=?', (server_id,))
+            conn.commit()
+
+        for scheduler, prefix in ((backup_scheduler.scheduler, f'backup_{server_id}'),
+                                  (task_scheduler.scheduler, f'task_{server_id}_'),
+                                  (message_scheduler.scheduler, f'msg_{server_id}_')):
+            for job in scheduler.get_jobs():
+                if job.id.startswith(prefix):
+                    try:
+                        scheduler.remove_job(job.id)
+                    except Exception:
+                        pass  # finished in the meantime
         return True
     
     # Required fields for managed.conf
@@ -5521,7 +6058,7 @@ class ServerManager:
                 f.write("# MServer Managed Server Configuration\n")
                 f.write("# Do not edit this file manually unless you know what you're doing\n\n")
                 for key, value in config.items():
-                    f.write(f"{key}={value}\n")
+                    f.write(f"{key}={_one_line(value)}\n")
         except Exception as e:
             print(f"Error writing managed.conf: {e}")
     
@@ -5661,8 +6198,8 @@ class ServerManager:
         Extract a ZIP of an existing server directory into a new managed one.
 
         Args:
-            name: Display name. Overridden by the archive's own managed.conf
-                ServerName when it carries one.
+            name: Display name; blank takes the ServerName of the archive's
+                own managed.conf.
             zip_path: Path to the uploaded archive. Not consumed — the caller
                 owns its cleanup.
             java_args: Launch arguments for the new server row.
@@ -5673,8 +6210,9 @@ class ServerManager:
             approved: False writes the row unapproved (server exists on disk
                 but cannot be started until an admin approves it).
             category: 'unmodded', 'modded' or 'bedrock'.
-            port: Port recorded in managed.conf (default '25565'). Not
-                checked for collisions here — the caller does that.
+            port: Port to run on; None keeps the one in the archive's
+                server.properties. See settle_port() for what happens when
+                another server has it.
             engine: Engine label for a fresh managed.conf; when omitted it is
                 guessed from category. Unused if the archive has one.
 
@@ -5707,20 +6245,25 @@ class ServerManager:
                 # every member resolves inside server_dir before extracting.
                 safe_extractall(zipf, server_dir)
 
-            subdirs = [d for d in server_dir.iterdir() if d.is_dir()]
-            if len(subdirs) == 1 and not any(server_dir.glob('*.jar')):
-                subdir = subdirs[0]
-                for item in subdir.iterdir():
-                    shutil.move(str(item), str(server_dir / item.name))
-                subdir.rmdir()
+            shutil.rmtree(server_dir / '__MACOSX', ignore_errors=True)
+            entries = list(server_dir.iterdir())
+            if len(entries) == 1 and entries[0].is_dir():
+                # Renamed first: the folder may contain an entry of its own name.
+                wrapper = entries[0].rename(server_dir / f'.import-{server_id}')
+                for item in wrapper.iterdir():
+                    item.rename(server_dir / item.name)
+                wrapper.rmdir()
 
+            is_bedrock = category == 'bedrock'
             found_jar = None
-            if executable_name:
+            # A plain file name only: joined to server_dir, a path would let the
+            # rename below take a file from anywhere the panel can write.
+            if executable_name and Path(executable_name).name == executable_name:
                 target = server_dir / executable_name
-                if target.exists() and target.suffix == '.jar':
+                if target.is_file() and target.suffix == '.jar':
                     found_jar = target
 
-            if not found_jar:
+            if not found_jar and not is_bedrock:
                 priority_names = ['server.jar', 'paper.jar', 'purpur.jar', 'folia.jar',
                                   'forge.jar', 'neoforge.jar']
                 fallback = None
@@ -5740,7 +6283,16 @@ class ServerManager:
                     standard_jar.unlink()
                 found_jar.rename(standard_jar)
 
-            executable = 'server.jar'
+            executable = 'server.sh' if is_bedrock else 'server.jar'
+            if is_bedrock:
+                binary = server_dir / 'bedrock_server'
+                if not binary.is_file():
+                    raise ValueError('No bedrock_server found in the archive')
+                binary.chmod(0o755)
+                launcher = server_dir / 'server.sh'
+                if not launcher.exists():
+                    launcher.write_text(BEDROCK_LAUNCHER)
+                launcher.chmod(0o755)
 
             managed_conf_path = server_dir / 'managed.conf'
             if managed_conf_path.exists():
@@ -5749,19 +6301,23 @@ class ServerManager:
                 if owner:
                     existing_conf['Owner'] = owner
                 existing_conf.pop('Modded', None)
+                if name:
+                    existing_conf['ServerName'] = name
+                if engine:
+                    existing_conf['Engine'] = engine
                 existing_conf.setdefault('Port', port or '25565')
                 existing_conf.setdefault('AutoStart', 'false')
                 existing_conf.setdefault('LastStarted', '')
                 self._write_managed_conf(server_dir, existing_conf)
-                imported_name    = existing_conf.get('ServerName', name)
+                imported_name    = existing_conf.get('ServerName') or 'Imported Server'
                 imported_version = existing_conf.get('Version', 'Unknown')
             else:
                 if not engine:
                     engine = 'Bedrock' if category == 'bedrock' else (
                              'Unknown' if category == 'modded' else 'Vanilla')
-                self._create_managed_conf(server_dir, server_id, name,
-                                          engine=engine, owner=owner, port=port)
-                imported_name    = name
+                imported_name    = name or 'Imported Server'
+                self._create_managed_conf(server_dir, server_id, imported_name,
+                                          engine=engine, owner=owner, port=port or '25565')
                 imported_version = 'Unknown'
 
             conn = get_db()
@@ -5780,6 +6336,55 @@ class ServerManager:
             if server_dir.exists():
                 shutil.rmtree(server_dir)
             return False, str(e)
+
+    def settle_port(self, server_id, requested=None):
+        """
+        Give a server that arrived with its own server.properties a free port.
+
+        Args:
+            requested: Port the user asked for, or None to keep the one in the
+                file (the edition's default if it names none).
+
+        Returns:
+            A sentence for the user if the server had to be moved to another
+            port, else None.
+
+        Side effects:
+            Writes the port into server.properties and managed.conf, under
+            port_lock so nothing else can claim it in between.
+        """
+        config = self.get_server_config(server_id)
+        server_dir = Path(config['serverPath'])
+        is_bedrock = config.get('category') == 'bedrock'
+        default = 19132 if is_bedrock else 25565
+        with self.port_lock:
+            current = self.get_server_ports(server_id)
+            wanted = _parse_port(requested) or _parse_port(current.get('server-port')) or default
+            used = self.get_all_used_ports(exclude_server_id=server_id)
+
+            # Bedrock binds a second port for IPv6: the next one, or its own.
+            if is_bedrock and str(wanted) == current.get('server-port'):
+                second = _parse_port(current.get('server-portv6')) or wanted + 1
+            else:
+                second = wanted + 1
+            ports = (wanted, second) if is_bedrock else (wanted,)
+            note = None
+            if any(str(p) in used for p in ports):
+                span = 2 if is_bedrock else 1
+                port = next((p for p in range(default, 65536 - span)
+                             if not any(str(p + i) in used for i in range(span))), None)
+                if port is None:
+                    return 'No free port is available. Set one in the server properties.'
+                note = f'Port {wanted} is used by another server, so this one was moved to {port}.'
+                ports = (port, port + 1)[:span]
+            updates = dict(zip(self.BOUND_PORT_KEYS, map(str, ports)))
+            if any(current.get(key) != value for key, value in updates.items()):
+                _set_properties_keys(server_dir / 'server.properties', updates)
+            managed = self._read_managed_conf(server_dir)
+            if managed and managed.get('Port') != updates['server-port']:
+                managed['Port'] = updates['server-port']
+                self._write_managed_conf(server_dir, managed)
+        return note
 
     def register_restored_server(self, server_id, owner=None):
         """
@@ -5865,6 +6470,10 @@ class ServerManager:
             # scheduled tasks, auto-start), rather than per route (issue #100).
             if not server_config.get('approved', True):
                 return False, "This server is waiting for admin approval and cannot be started yet."
+            if self.shutting_down:
+                return False, "The panel is shutting down."
+            if server_id in self._maintenance:
+                return False, f"This server cannot be started while {self._maintenance[server_id]} is in progress."
             if server_id in self.copying:
                 return False, "This server's files are still being copied from the original. Try again when the duplicate task finishes."
             
@@ -5902,6 +6511,7 @@ class ServerManager:
                     restart_attempts=server_config.get('restartAttempts', 3))
                 instance.start()
                 self.servers[server_id] = instance
+                self.pending_restarts.discard(server_id)
                 
                 # Update LastStarted in managed.conf
                 managed_conf_path = server_path / 'managed.conf'
@@ -5919,8 +6529,15 @@ class ServerManager:
                 return False, str(e)
     
     def stop_server(self, server_id):
-        """Stop a Minecraft server gracefully"""
+        """Stop a Minecraft server gracefully. For a crashed server waiting to
+        be restarted automatically, this cancels the restart instead."""
         with self.lock:
+            if server_id in self.pending_restarts:
+                self.pending_restarts.discard(server_id)
+                instance = self.servers.get(server_id)
+                if not instance or not instance.is_running():
+                    self.broadcast_status(server_id)
+                    return True, "Automatic restart cancelled"
             if server_id not in self.servers:
                 return False, "Server is not running"
             
@@ -5937,23 +6554,18 @@ class ServerManager:
         pause 5s so the stopped state is visible, then start it again. Runs in a
         background thread so the request returns immediately. Returns (True, message)."""
         def _worker():
-            cur = self.servers.get(server_id)
-            if cur and cur.is_running():
-                self.stop_server(server_id)
-                # stop_server force-kills after 30s; wait up to ~35s for exit.
-                for _ in range(70):
-                    inst = self.servers.get(server_id)
-                    if not inst or not inst.is_running():
-                        break
-                    time.sleep(0.5)
+            self.stop_and_wait(server_id)
             time.sleep(5)
-            self.start_server(server_id)
+            started, message = self.start_server(server_id)
+            if not started:
+                print(f"[Restart] Could not start {server_id}: {message}")
         threading.Thread(target=_worker, daemon=True).start()
         return True, "Server restarting"
 
     def kill_server(self, server_id):
         """Forcefully kill a Minecraft server process"""
         with self.lock:
+            self.pending_restarts.discard(server_id)
             if server_id not in self.servers:
                 return False, "Server is not running"
             
@@ -5997,7 +6609,9 @@ class ServerManager:
                         if line and not line.startswith('#') and '=' in line:
                             key, value = line.split('=', 1)
                             if key.strip() == 'server-port':
-                                return value.strip()
+                                # The owner can write anything here, and the
+                                # port is shown to others.
+                                return value.strip() if _parse_port(value) else None
             return None
         except Exception:
             return None
@@ -6218,12 +6832,18 @@ class ServerInstance:
 
         # Set environment
         env = os.environ.copy()
+        env.pop('SECRET_KEY', None)  # signs panel sessions; no business of a plugin
         env['PYTHONUNBUFFERED'] = '1'
         
         if self.is_bedrock:
             # Bedrock server: run the server.sh wrapper script
             executable_path = self.server_path / self.executable
             upgrade_bedrock_launcher(executable_path)
+            # The launcher execs this binary, and neither an upload nor an
+            # archive made elsewhere is sure to have kept its execute bit.
+            binary = self.server_path / 'bedrock_server'
+            if binary.is_file() and not os.access(binary, os.X_OK):
+                binary.chmod(binary.stat().st_mode | 0o755)
             args = ['bash', str(executable_path)]
         else:
             # Java server: run java -jar. A configured memory cap is folded into
@@ -6297,6 +6917,10 @@ class ServerInstance:
                 if ready:
                     # Data is available, read it
                     chunk = os.read(fd, 4096)
+                    if not chunk:
+                        # stdout closed while the process lives on; select()
+                        # would report it ready forever.
+                        self.process.wait()
                     if chunk:
                         buffer += chunk
                         
@@ -6329,15 +6953,11 @@ class ServerInstance:
                             last_partial_send = current_time
             
             # Read any remaining output after process exits
-            remaining = self.process.stdout.read()
-            if remaining:
-                try:
-                    line = remaining.decode('utf-8', errors='replace')
-                except:
-                    line = remaining.decode('latin-1', errors='replace')
-                if line:
-                    self._broadcast({'type': 'output', 'data': line, 'serverId': self.server_id})
-                    self._add_to_buffer(line)
+            remaining = buffer + (self.process.stdout.read() or b'')
+            for line_bytes in remaining.splitlines(keepends=True):
+                line = line_bytes.decode('utf-8', errors='replace')
+                self._broadcast({'type': 'output', 'data': line, 'serverId': self.server_id})
+                self._add_to_buffer(line)
         except Exception as e:
             self._broadcast({'type': 'error', 'data': f'Stream error: {str(e)}\n', 'serverId': self.server_id})
     
@@ -6358,7 +6978,8 @@ class ServerInstance:
             self.online_players = {}
             self._start_notified = False
             self._broadcast({'type': 'info', 'data': f'Server stopped with code {code}\n', 'serverId': self.server_id})
-            self._broadcast({'type': 'status', 'serverId': self.server_id, 'status': self.status.value, 'running': False})
+            # Not self.status: a hung server killed for a restart is 'restarting'.
+            server_manager.broadcast_status(self.server_id)
             # Notify subscribers that the server stopped
             try:
                 cfg = server_manager.get_server_config(self.server_id)
@@ -6611,6 +7232,8 @@ class ServerInstance:
             'Server crashed — restarting',
             f'"{name}" {detail}. Restarting automatically (attempt {used} of '
             f'{self.restart_attempts}).')
+        server_manager.pending_restarts.add(self.server_id)
+        server_manager.broadcast_status(self.server_id)
         threading.Thread(target=self._delayed_restart, args=(CRASH_RESTART_DELAY_SECONDS,),
                          daemon=True).start()
 
@@ -6619,15 +7242,21 @@ class ServerInstance:
 
         The delay lets the listening port and any world lock file clear before
         the next launch. Skips the restart if something else already started the
-        server in the meantime.
+        server in the meantime, or if a Stop or Kill cancelled it by taking the
+        server out of server_manager.pending_restarts.
         """
         time.sleep(delay)
         try:
+            if self.server_id not in server_manager.pending_restarts:
+                self._note('Automatic restart cancelled.')
+                return
+            server_manager.pending_restarts.discard(self.server_id)
             current = server_manager.servers.get(self.server_id)
             if current is not None and current is not self and current.is_running():
                 return
             ok, msg = server_manager.start_server(self.server_id)
             if not ok:
+                server_manager.broadcast_status(self.server_id)
                 self._note(f'Automatic restart failed: {msg}')
                 self._alert_owner_and_admins(
                     'Automatic restart failed',
@@ -6677,6 +7306,8 @@ class ServerInstance:
             except Exception as e:
                 self._note(f'Failed to kill hung server: {e}')
                 return
+            server_manager.pending_restarts.add(self.server_id)
+            server_manager.broadcast_status(self.server_id)
             self._delayed_restart(CRASH_RESTART_DELAY_SECONDS)
         threading.Thread(target=_worker, daemon=True).start()
         return True
@@ -6956,7 +7587,13 @@ class ServerInstance:
                     self._sample_resources()
                 except Exception as e:
                     app.logger.error(f'[Limits] Sampling failed for {self.server_id}: {e}')
-            
+
+            # Shutting down: the port closes long before the world is saved, so
+            # the readiness checks below would relabel it running/unresponsive.
+            if self.status == ServerStatus.STOPPING:
+                time.sleep(2)
+                continue
+
             # Bedrock servers: simplified status detection (process-based only)
             # Bedrock uses UDP for queries which is more complex, so we just check if process is running
             if self.is_bedrock:
@@ -7011,7 +7648,8 @@ class ServerInstance:
                 else:
                     if self._unresponsive_since is None and elapsed >= 30:
                         self._unresponsive_since = time.time()
-                    if (self.auto_restart and self._was_responsive and self._unresponsive_since
+                    if (self.auto_restart and not self._intentional_stop
+                            and self._was_responsive and self._unresponsive_since
                             and time.time() - self._unresponsive_since >= HANG_RESTART_SECONDS):
                         # Returns True only when it is about to kill and
                         # relaunch — then this instance is finished. With the
@@ -7070,8 +7708,9 @@ class ServerInstance:
             self.send_command('stop')
             
             def force_kill():
-                time.sleep(30)
+                time.sleep(STOP_TIMEOUT_SECONDS)
                 if self.is_running():
+                    self._note(f'Still running {STOP_TIMEOUT_SECONDS}s after stop — killing it.')
                     self.process.kill()
             
             threading.Thread(target=force_kill, daemon=True).start()
@@ -7171,7 +7810,9 @@ class RollbackManager:
         Any point already 'pending' for this server is superseded — marked
         'verified' with a note — because the newer change is now the thing under
         test, and leaving two open points would make a later crash ambiguous
-        about which change to undo.
+        about which change to undo. A newer version change also closes any
+        'failed' point, whose change it replaces; the point can still be
+        rolled back to from the list.
         """
         conn = get_db()
         conn.execute(
@@ -7179,6 +7820,12 @@ class RollbackManager:
                SET status='verified', detail='Superseded by a newer change', resolved=?
                WHERE server_id=? AND status=?""",
             (datetime.now().isoformat(), server_id, self.OPEN_STATUS))
+        if kind == 'version_change':
+            conn.execute(
+                """UPDATE rollback_points
+                   SET status='dismissed', detail='Superseded by a newer change', resolved=?
+                   WHERE server_id=? AND status='failed'""",
+                (datetime.now().isoformat(), server_id))
         point_id = str(uuid.uuid4())
         conn.execute(
             '''INSERT INTO rollback_points
@@ -7188,7 +7835,14 @@ class RollbackManager:
             (point_id, server_id, kind, backup_name, label or '', from_version,
              to_version, engine, self.OPEN_STATUS, datetime.now().isoformat(), created_by))
         conn.commit()
+        self._changed(server_id)
         return self.get(point_id)
+
+    @staticmethod
+    def _changed(server_id):
+        """Tell everyone watching the server to read its rollback points again."""
+        socketio.emit('message', {'type': 'rollback_points', 'serverId': server_id},
+                      to=f'server_{server_id}', namespace='/')
 
     def get(self, point_id):
         """Return one rollback point as a dict, or None."""
@@ -7217,7 +7871,21 @@ class RollbackManager:
             'UPDATE rollback_points SET status=?, detail=?, resolved=? WHERE id=?',
             (status, detail, datetime.now().isoformat(), point_id))
         conn.commit()
-        return self.get(point_id)
+        point = self.get(point_id)
+        if point:
+            self._changed(point['serverId'])
+        return point
+
+    def close_newer(self, point):
+        """Close the open points of changes made after this one, once it has
+        been rolled back to: those changes are gone from the server too."""
+        conn = get_db()
+        conn.execute(
+            """UPDATE rollback_points
+               SET status='dismissed', detail='Undone by rolling back to an earlier point', resolved=?
+               WHERE server_id=? AND created>? AND status IN ('pending', 'failed')""",
+            (datetime.now().isoformat(), point['serverId'], point['created']))
+        conn.commit()
 
     def mark_healthy(self, server_id):
         """Promote a still-pending point to 'verified' — the change held up.
@@ -7233,6 +7901,8 @@ class RollbackManager:
             (f'Server ran for {ROLLBACK_HEALTH_WINDOW_SECONDS}s after the change',
              datetime.now().isoformat(), server_id, self.OPEN_STATUS))
         conn.commit()
+        if cur.rowcount:
+            self._changed(server_id)
         return cur.rowcount
 
     def mark_crashed(self, server_id, detail):
@@ -7256,6 +7926,8 @@ class RollbackManager:
             change = point.get('label') or (
                 f"version change {point.get('fromVersion') or '?'} → "
                 f"{point.get('toVersion') or '?'}")
+            if point['kind'] == 'manual':
+                change = f'the restore point "{change}" was taken'
             notification_manager.notify_admins(
                 'system', f'Update may have failed — {name}',
                 f'"{name}" {detail} after {change}. A rollback point from before the '
@@ -7276,10 +7948,14 @@ class RollbackManager:
 
     def delete(self, point_id):
         """Forget a rollback point. The archive it names is left on disk."""
+        point = self.get(point_id)
+        if not point:
+            return False
         conn = get_db()
-        cur = conn.execute('DELETE FROM rollback_points WHERE id=?', (point_id,))
+        conn.execute('DELETE FROM rollback_points WHERE id=?', (point_id,))
         conn.commit()
-        return cur.rowcount > 0
+        self._changed(point['serverId'])
+        return True
 
     @staticmethod
     def _row_to_dict(row):
@@ -7741,6 +8417,7 @@ class JobManager:
         self.server_manager = server_manager
         self.executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='job')
         self.handlers = {}                 # type -> handler(job_id, params, progress_cb, cancel_evt)
+        self.abort_handlers = {}           # type -> on_abort(params), see register()
         self._guard = threading.Lock()      # protects the dicts below
         self._server_locks = {}             # server_id -> threading.Lock
         self._cancel_flags = {}             # job_id -> threading.Event
@@ -7749,14 +8426,21 @@ class JobManager:
         # init_db() already flips interrupted rows to 'failed' on boot.
 
     # ---- registration ----
-    def register(self, job_type, handler):
-        """Register a handler for a job type. handler(job_id, params, progress_cb, cancel_evt)."""
+    def register(self, job_type, handler, on_abort=None):
+        """Register a handler for a job type. handler(job_id, params, progress_cb, cancel_evt).
+
+        on_abort(params), if given, runs whenever a job of this type fails or is
+        cancelled — including one cancelled before its handler ever ran, which
+        no cleanup inside the handler can cover."""
         self.handlers[job_type] = handler
+        if on_abort:
+            self.abort_handlers[job_type] = on_abort
 
     # ---- helpers ----
-    def _server_lock(self, server_id):
+    def server_lock(self, server_id):
         """Return (creating on first use) the lock that serialises jobs for
-        one server. Jobs on different servers run concurrently."""
+        one server. Jobs on different servers run concurrently. Work outside
+        the queue that rewrites a server's files takes it too."""
         with self._guard:
             lock = self._server_locks.get(server_id)
             if lock is None:
@@ -7799,10 +8483,11 @@ class JobManager:
     def _emit(self, event, job):
         """Emit a job event to the owner's user room and the admins room."""
         try:
+            # One emit to both rooms: an admin who started the job is in both,
+            # and would be told twice by two.
             owner = job.get('createdBy')
-            if owner:
-                self.socketio.emit(event, {'job': job}, to=f'user_{owner}')
-            self.socketio.emit(event, {'job': job}, to='admins')
+            rooms = ['admins'] + ([f'user_{owner}'] if owner else [])
+            self.socketio.emit(event, {'job': job}, to=rooms)
         except Exception as e:
             print(f"[JobManager] emit failed for {event}: {e}")
 
@@ -7844,7 +8529,7 @@ class JobManager:
             params: Handler-specific dict, JSON-encoded into the row.
             created_by: User id; determines who sees the job and its events.
             server_id: When set, this job serialises against other jobs for
-                the same server (see _server_lock).
+                the same server (see server_lock).
 
         Returns:
             The new job id. The work has not started when this returns —
@@ -7960,6 +8645,14 @@ class JobManager:
              job_id)
         )
         conn.commit()
+        if status != 'completed':
+            job = self.get_job(job_id)
+            on_abort = self.abort_handlers.get(job['type']) if job else None
+            if on_abort:
+                try:
+                    on_abort(job.get('params') or {})
+                except Exception as e:
+                    print(f"[JobManager] Cleanup after {job['type']} {job_id} failed: {e}")
         event = {'completed': 'job_completed', 'failed': 'job_failed',
                  'cancelled': 'job_cancelled'}.get(status, 'job_completed')
         self._emit(event, self.get_job(job_id))
@@ -8004,7 +8697,7 @@ class JobManager:
             self._finish(job_id, 'failed', error=f"No handler for job type '{job['type']}'")
             return
         server_id = job.get('serverId')
-        lock = self._server_lock(server_id) if server_id else None
+        lock = self.server_lock(server_id) if server_id else None
         if lock:
             lock.acquire()
         try:
@@ -8070,14 +8763,14 @@ def _job_backup(job_id, params, progress, cancel):
         exception on failure; the runner records either as the job's status.
 
     Side effects:
-        Stops a running server first (a 'say' warning, then up to 60s for a
-        clean exit) and restarts it afterwards — including on the cancel and
+        Stops a running server first (a 'say' warning, then waits for it to
+        exit) and restarts it afterwards — including on the cancel and
         failure paths, so a failed backup never leaves the server down.
-        Writes backups/<server_id>/<name>.zip with a backup_manifest.json
-        member, verifies it, attempts the configured external upload
-        (warn-only), logs a backup_events row either way, and prunes old
-        backups when autoDeleteExpiredBackups is on. A cancelled run deletes
-        its partial archive.
+        Writes backups/<server_id>/<name>.zip via write_server_backup(),
+        attempts the configured external upload (warn-only), logs a
+        backup_events row either way, and prunes old backups when
+        autoDeleteExpiredBackups is on. An archive that does not verify is a
+        failed backup, and a failed or cancelled run leaves no file behind.
     """
     server_id = params['serverId']
     compression_level = max(0, min(9, int(params.get('compressionLevel', 6))))
@@ -8089,42 +8782,27 @@ def _job_backup(job_id, params, progress, cancel):
     timestamp = datetime.now().strftime('%Y-%m-%dT%H-%M-%S')
     backup_dir = BACKUPS_DIR / server_id
     backup_dir.mkdir(parents=True, exist_ok=True)
+    backup_name = unused_backup_name(backup_dir, params.get('customName') or f'backup-{timestamp}.zip')
+    backup_path = backup_dir / backup_name
+
+    def on_file(i, total):
+        if cancel and cancel.is_set():
+            raise JobCancelled()
+        if i % 50 == 0:
+            progress(5 + int((i / max(total, 1)) * 80))  # 5–85%
 
     instance = server_manager.servers.get(server_id)
     was_running = instance is not None and instance.is_running()
-    if was_running:
-        progress(2, 'Stopping server…')
-        server_manager.send_command(server_id, "say [Backup] Server is being stopped for a backup...")
-        time.sleep(2)
-        server_manager.stop_server(server_id)
-        for _ in range(60):
-            time.sleep(1)
-            inst = server_manager.servers.get(server_id)
-            if inst is None or not inst.is_running():
-                break
-
-    custom_name = params.get('customName', '')
-    backup_name = custom_name if custom_name else f'backup-{timestamp}.zip'
-    backup_path = backup_dir / backup_name
     try:
-        all_files = [Path(root) / f for root, _, files in os.walk(server_path) for f in files]
-        total = len(all_files) or 1
-        progress(5, 'Archiving files…')
-        with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED,
-                             compresslevel=compression_level) as zipf:
-            for i, fp in enumerate(all_files):
-                if cancel and cancel.is_set():
-                    raise JobCancelled()
-                zipf.write(fp, fp.relative_to(server_path))
-                if i % 50 == 0:
-                    progress(5 + int((i / total) * 80))  # 5–85%
-            zipf.writestr('backup_manifest.json',
-                          json.dumps({'type': 'full', 'created': timestamp,
-                                      'file_count': len(all_files)}, indent=2))
-
-        progress(88, 'Verifying…')
-        size = backup_path.stat().st_size
-        ok, checksum, _verify_err = verify_backup_file(backup_path)
+        with server_manager.maintenance(server_id, 'a backup'):
+            if was_running:
+                progress(2, 'Stopping server…')
+                server_manager.send_command(server_id, "say [Backup] Server is being stopped for a backup...")
+                time.sleep(2)
+                server_manager.stop_and_wait(server_id)
+            progress(5, 'Archiving files…')
+            size, checksum = write_server_backup(server_path, backup_path, compression_level, on_file)
+        progress(88, 'Finishing…')
 
         ext_ok, ext_msg = upload_backup_to_external(backup_path, server_id, backup_name)
         if not ext_ok:
@@ -8132,8 +8810,7 @@ def _job_backup(job_id, params, progress, cancel):
 
         backup_scheduler._log_backup_event(server_id, {
             'type': backup_type, 'backupName': backup_name, 'size': size,
-            'compressionLevel': compression_level, 'verified': ok,
-            'checksum': checksum, 'uploaded_to_external': ext_ok, 'success': True
+            'checksum': checksum, 'success': True
         })
 
         if settings_manager.get_app_settings().get('autoDeleteExpiredBackups', False):
@@ -8151,35 +8828,30 @@ def _job_backup(job_id, params, progress, cancel):
                 created_by=params.get('createdBy'))
             point_id = point['id'] if point else None
 
-        if was_running:
-            progress(95, 'Restarting server…')
-            server_manager.start_server(server_id)
-
-        return {'backup': backup_name, 'size': size, 'verified': ok, 'checksum': checksum,
+        return {'backup': backup_name, 'size': size, 'verified': True, 'checksum': checksum,
                 'rollbackPointId': point_id}
 
     except JobCancelled:
-        try:
-            if backup_path.exists():
-                backup_path.unlink()
-        except Exception:
-            pass
-        if was_running:
-            try:
-                server_manager.start_server(server_id)
-            except Exception:
-                pass
         raise
     except Exception as e:
         backup_scheduler._log_backup_event(server_id, {
             'type': backup_type, 'backupName': backup_name, 'success': False, 'error': str(e)
         })
-        if was_running:
-            try:
-                server_manager.start_server(server_id)
-            except Exception:
-                pass
         raise
+    finally:
+        if was_running:
+            _restart_after_job(server_id)
+
+
+def _restart_after_job(server_id):
+    """Bring back a server a job stopped. Never raises: the job's own outcome
+    is what gets reported, with a console note if the restart did not work."""
+    try:
+        started, message = server_manager.start_server(server_id)
+    except Exception as e:
+        started, message = False, str(e)
+    if not started:
+        print(f"[JobManager] Could not restart {server_id}: {message}")
 
 
 def _job_restore(job_id, params, progress, cancel):
@@ -8191,22 +8863,19 @@ def _job_restore(job_id, params, progress, cancel):
         params: 'serverId' and 'backupName' — the name is already sanitised
             by the submitting route, which is why it is joined directly here.
         progress: Callback(pct, message=None).
-        cancel: threading.Event; honoured only while clearing the directory,
-            not during extraction.
+        cancel: threading.Event; honoured until the new files are swapped in.
 
     Returns:
-        {'backup': backup_name}. Raises on failure, or JobCancelled if the
-        user cancels during the clearing phase.
+        {'backup': backup_name}. Raises on failure, or JobCancelled.
 
     Side effects:
-        **Destructive and only partly reversible.** Stops a running server
-        (a 'say' warning, then up to 60s for a clean exit), then deletes
-        every entry in the server directory before extracting the archive
-        over it via safe_extractall(). A failure or cancellation part-way
-        through the clear leaves the directory emptied — the server is
-        restarted, but its contents are whatever the archive managed to
-        restore. The server is restarted on both the success and failure
-        paths if it was running.
+        Replaces everything in the server directory with the archive's
+        contents. The archive is unpacked into a scratch directory next to the
+        live files first, and only then swapped in by renaming, so a failure
+        or cancellation at any point leaves the server as it was. That needs
+        room for both copies; without it the job fails before touching
+        anything. A running server is stopped for this and started again
+        whatever the outcome.
     """
     server_id = params['serverId']
     backup_name = params['backupName']  # already sanitized in the route
@@ -8229,45 +8898,87 @@ def _job_restore(job_id, params, progress, cancel):
     if bad_member is not None:
         raise Exception(f'Backup is corrupt (bad entry: {bad_member}); nothing was changed')
 
+    if cancel and cancel.is_set():
+        raise JobCancelled()
     instance = server_manager.servers.get(server_id)
     was_running = instance is not None and instance.is_running()
-    if was_running:
-        progress(5, 'Stopping server…')
-        server_manager.send_command(server_id, "say [Restore] Server is being stopped to restore a backup...")
-        time.sleep(2)
-        server_manager.stop_server(server_id)
-        for _ in range(60):
-            time.sleep(1)
-            inst = server_manager.servers.get(server_id)
-            if inst is None or not inst.is_running():
-                break
+    try:
+        with server_manager.maintenance(server_id, 'a restore'):
+            if was_running:
+                progress(15, 'Stopping server…')
+                server_manager.send_command(server_id, "say [Restore] Server is being stopped to restore a backup...")
+                time.sleep(2)
+                server_manager.stop_and_wait(server_id)
+            _replace_directory_from_zip(backup_path, server_path, job_id, progress, cancel)
+        return {'backup': backup_name}
+    finally:
+        if was_running:
+            _restart_after_job(server_id)
+
+
+def _replace_directory_from_zip(zip_path, target_dir, tag, progress, cancel=None):
+    """
+    Make target_dir hold exactly what zip_path contains, or leave it untouched.
+
+    Args:
+        zip_path: Archive, already validated by the caller.
+        target_dir: Live directory whose contents are replaced.
+        tag: Unique suffix for the two scratch directories.
+        progress: Callback(pct, message=None), used from 20% to 90%.
+        cancel: threading.Event, honoured until the swap starts.
+
+    Side effects:
+        Unpacks into target_dir/.mserver-restore-<tag>, moves the current
+        contents into target_dir/.mserver-previous-<tag>, moves the new ones
+        up, then deletes the previous ones. A failure during the swap moves
+        everything back. Everything stays on one filesystem, so the moves are
+        renames.
+    """
+    target_dir = Path(target_dir)
+    staging = target_dir / f'{RESTORE_STAGING_PREFIX}{tag}'
+    previous = target_dir / f'.mserver-previous-{tag}'
+
+    # Unpacked but never swapped in, e.g. the panel was killed mid-restore.
+    for leftover in target_dir.glob(RESTORE_STAGING_PREFIX + '*'):
+        shutil.rmtree(leftover, ignore_errors=True)
 
     try:
-        progress(20, 'Clearing server directory…')
-        for item in server_path.iterdir():
-            if cancel and cancel.is_set():
-                raise JobCancelled()
-            if item.is_dir():
-                shutil.rmtree(item)
-            else:
-                item.unlink()
-
-        progress(45, 'Extracting backup…')
-        with zipfile.ZipFile(backup_path, 'r') as zipf:
-            safe_extractall(zipf, server_path)
-
-        if was_running:
-            progress(90, 'Restarting server…')
-            server_manager.start_server(server_id)
-
-        return {'backup': backup_name}
-    except Exception:
-        if was_running:
-            try:
-                server_manager.start_server(server_id)
-            except Exception:
-                pass
+        with zipfile.ZipFile(zip_path, 'r') as zipf:
+            needed = sum(info.file_size for info in zipf.infolist())
+            free = shutil.disk_usage(target_dir).free
+            if needed > free:
+                raise Exception(
+                    f'Not enough disk space to restore: needs {needed / 1024**3:.1f} GB, '
+                    f'{free / 1024**3:.1f} GB free. Nothing was changed.')
+            progress(20, 'Extracting backup…')
+            staging.mkdir()
+            safe_extractall(zipf, staging)
+        # Raises JobCancelled if that was asked for meanwhile.
+        progress(80, 'Replacing server files…')
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
         raise
+
+    moved_out, moved_in = [], []
+    try:
+        previous.mkdir()
+        for item in list(target_dir.iterdir()):
+            if item not in (staging, previous):
+                item.rename(previous / item.name)
+                moved_out.append(item.name)
+        for item in list(staging.iterdir()):
+            item.rename(target_dir / item.name)
+            moved_in.append(item.name)
+    except BaseException:
+        for name in moved_in:
+            (target_dir / name).rename(staging / name)
+        for name in moved_out:
+            (previous / name).rename(target_dir / name)
+        previous.rmdir()
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    staging.rmdir()
+    shutil.rmtree(previous, ignore_errors=True)
 
 
 def _job_delete_server(job_id, params, progress, cancel):
@@ -8296,6 +9007,8 @@ def _job_delete_server(job_id, params, progress, cancel):
     progress(10, 'Stopping server…')
     # delete_server() stops the server, removes files (if requested), and the DB row.
     # rmtree is not interruptible mid-call, so this job is best-effort cancellable.
+    if server_id in server_manager.copying:
+        raise Exception('This server is still being copied. Cancel the duplicate task or wait for it to finish.')
     progress(40, 'Removing files…' if delete_files else 'Removing configuration…')
     ok = server_manager.delete_server(server_id, delete_files=delete_files)
     if not ok:
@@ -8315,9 +9028,49 @@ _DUPLICATE_PLAYER_ENTRIES = {
 _DUPLICATE_SKIP_ENTRIES = {'managed.conf', 'logs', 'crash-reports', 'debug', 'cache'}
 
 
+def _parse_port(value):
+    """A port number as an int, or None if value is not one."""
+    try:
+        port = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
+def _one_line(value):
+    """A value as it may be written to a key=value file: without the control
+    characters that would let it start a line, and so a key, of its own."""
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    return re.sub(r'[\x00-\x1f\x7f]', '', str(value))
+
+
 def _is_world_dir(path):
     """A Java world folder (has level.dat) or Bedrock's worlds/ directory."""
     return path.is_dir() and (path.name == 'worlds' or (path / 'level.dat').is_file())
+
+
+def _world_directory(server_id):
+    """
+    Where this server keeps its world: the folder named by level-name in
+    server.properties, which is under worlds/ on Bedrock. Raises ValueError if
+    level-name points outside the server's directory.
+    """
+    config = server_manager.get_server_config(server_id) or {}
+    server_path = server_manager.get_server_path(server_id).resolve()
+    is_bedrock = config.get('category') == 'bedrock'
+    name = 'Bedrock level' if is_bedrock else 'world'
+    properties_path = server_path / 'server.properties'
+    if properties_path.exists():
+        for line in properties_path.read_text(encoding='utf-8', errors='replace').splitlines():
+            key, sep, value = line.partition('=')
+            if sep and key.strip() == 'level-name' and value.strip():
+                name = value.strip()
+    parent = server_path / 'worlds' if is_bedrock else server_path
+    world = (parent / name).resolve()
+    if parent not in world.parents:
+        raise ValueError(f'level-name in server.properties is not a usable folder name: {name}')
+    return world
 
 
 def _set_properties_keys(properties_path, updates):
@@ -8329,11 +9082,54 @@ def _set_properties_keys(properties_path, updates):
     for line in lines:
         key = line.split('=', 1)[0].strip() if '=' in line and not line.lstrip().startswith('#') else None
         if key in pending:
-            out.append(f'{key}={pending.pop(key)}')
+            out.append(f'{key}={_one_line(pending.pop(key))}')
         else:
             out.append(line)
-    out.extend(f'{k}={v}' for k, v in pending.items())
+    out.extend(f'{k}={_one_line(v)}' for k, v in pending.items())
     properties_path.write_text('\n'.join(out) + '\n', encoding='utf-8')
+
+
+def _side_ports_for_copy(source_props, server_port):
+    """
+    New RCON and query ports for a duplicated server.
+
+    Args:
+        source_props: The original's server.properties as a dict.
+        server_port: The copy's own game port.
+
+    Returns:
+        The keys to change, only those the original sets. Copied as they are,
+        both servers would ask for the same ports and the one started second
+        would run without RCON or query.
+    """
+    changes = {}
+    if source_props.get('query.port'):
+        # UDP, so it can share the number of the (TCP) game port — which is
+        # also Minecraft's own default.
+        changes['query.port'] = str(server_port)
+    if source_props.get('rcon.port'):
+        taken = set(server_manager.get_all_used_ports())
+        for server_id in server_manager.get_all_server_ids():
+            try:
+                taken.add(_properties_dict(server_manager.get_server_path(server_id)).get('rcon.port'))
+            except (LookupError, OSError):
+                continue
+        start = (_parse_port(source_props['rcon.port']) or 25575) + 1
+        for port in [*range(start, 65536), *range(1024, start)]:
+            if str(port) not in taken:
+                changes['rcon.port'] = str(port)
+                break
+    return changes
+
+
+def _properties_dict(server_dir):
+    """A server's server.properties as a dict; empty if there is none."""
+    path = Path(server_dir) / 'server.properties'
+    if not path.is_file():
+        return {}
+    pairs = (line.split('=', 1) for line in path.read_text(encoding='utf-8', errors='replace').splitlines()
+             if '=' in line and not line.lstrip().startswith('#'))
+    return {key.strip(): value.strip() for key, value in pairs}
 
 
 def _job_duplicate_server(job_id, params, progress, cancel):
@@ -8359,7 +9155,8 @@ def _job_duplicate_server(job_id, params, progress, cancel):
         copy's server.properties, and rebuilds its managed.conf from the
         original's with the copy's id, name, owner and port. The target stays
         in server_manager.copying until this returns, so it cannot be started
-        half-copied. A failure leaves the partial copy for the owner to delete.
+        half-copied. If the job fails or is cancelled the partial copy is
+        deleted again (_abort_duplicate_server).
     """
     source_id, target_id = params['sourceId'], params['targetId']
     try:
@@ -8406,8 +9203,13 @@ def _job_duplicate_server(job_id, params, progress, cancel):
         motd = params.get('motd')
         if motd:
             props['server-name' if target_cfg.get('category') == 'bedrock' else 'motd'] = motd
-        if props:
-            _set_properties_keys(target_dir / 'server.properties', props)
+        with server_manager.port_lock:
+            # From the original: the copied file already has these same values,
+            # and would count as taking them.
+            props.update(_side_ports_for_copy(
+                _properties_dict(source_dir), props.get('server-port', '')))
+            if props:
+                _set_properties_keys(target_dir / 'server.properties', props)
 
         managed = server_manager._read_managed_conf(source_dir)
         managed.update({
@@ -8421,7 +9223,19 @@ def _job_duplicate_server(job_id, params, progress, cancel):
         })
         server_manager._write_managed_conf(target_dir, managed)
         progress(100, f'Copied {len(files)} files')
+        server_manager.copying.discard(target_id)
         return {'serverId': target_id, 'files': len(files)}
+    except FileNotFoundError as e:
+        raise Exception(f'A file disappeared while it was being copied ({e.filename}). '
+                        f'Stop the original server and try again.')
+
+
+def _abort_duplicate_server(params):
+    """Remove the half-made copy of a duplicate job that did not finish. The
+    row and directory were created for this job alone; the original is untouched."""
+    target_id = params['targetId']
+    try:
+        server_manager.delete_server(target_id, delete_files=True)
     finally:
         server_manager.copying.discard(target_id)
 
@@ -8464,19 +9278,18 @@ def _job_zip_download(job_id, params, progress, cancel):
     total = len(all_files) or 1
     progress(2, 'Archiving files…')
     try:
-        with zipfile.ZipFile(out_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+        with zipfile.ZipFile(out_path, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as zf:
             for i, fp in enumerate(all_files):
                 if cancel and cancel.is_set():
                     raise JobCancelled()
-                zf.write(str(fp), str(fp.relative_to(full_path)))
+                try:
+                    zf.write(str(fp), str(fp.relative_to(full_path)))
+                except FileNotFoundError:
+                    continue  # deleted by the live server since it was listed
                 if i % 25 == 0:
                     progress(2 + int((i / total) * 96))  # 2–98%
-    except JobCancelled:
-        try:
-            if out_path.exists():
-                out_path.unlink()
-        except Exception:
-            pass
+    except BaseException:
+        out_path.unlink(missing_ok=True)
         raise
 
     size = out_path.stat().st_size
@@ -8545,6 +9358,7 @@ def _job_rollback(job_id, params, progress, cancel):
     except Exception as e:
         app.logger.error(f'[Rollback] Version re-sync failed for {server_id}: {e}')
 
+    rollback_manager.close_newer(point)
     rollback_manager.set_status(
         point_id, 'rolled_back',
         f"Restored {point['backupName']}" +
@@ -8559,7 +9373,31 @@ job_manager.register('restore', _job_restore)
 job_manager.register('delete_server', _job_delete_server)
 job_manager.register('zip_download', _job_zip_download)
 job_manager.register('jar_download', _job_jar_download)
-job_manager.register('duplicate_server', _job_duplicate_server)
+job_manager.register('duplicate_server', _job_duplicate_server, on_abort=_abort_duplicate_server)
+
+
+def _prune_history():
+    """
+    Delete finished jobs and read or dismissed notifications older than
+    HISTORY_RETENTION_DAYS. Unread notifications and jobs that have not
+    finished stay however old they are. 0 keeps everything.
+    """
+    if HISTORY_RETENTION_DAYS <= 0:
+        return
+    conn = get_db()
+    try:
+        age = timedelta(days=HISTORY_RETENTION_DAYS)
+        # Jobs are stamped in local time, notifications in UTC.
+        conn.execute(
+            "DELETE FROM jobs WHERE status NOT IN ('queued', 'running') "
+            'AND COALESCE(finished, created) < ?', ((datetime.now() - age).isoformat(),))
+        conn.execute(
+            'DELETE FROM notifications WHERE (read=1 OR dismissed=1) AND created < ?',
+            ((datetime.now(timezone.utc) - age).isoformat(),))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        print(f'[Cleanup] Could not prune old history: {e}')
 
 
 def _cleanup_job_artifacts(max_age_hours=24):
@@ -8599,6 +9437,16 @@ backup_scheduler.scheduler.add_job(
     _cleanup_job_artifacts, 'interval', hours=6,
     id='job_artifact_cleanup', replace_existing=True,
     next_run_time=datetime.now() + timedelta(seconds=30)
+)
+backup_scheduler.scheduler.add_job(
+    _sweep_held_requests, 'interval', hours=6,
+    id='held_request_cleanup', replace_existing=True,
+    next_run_time=datetime.now() + timedelta(seconds=45)
+)
+backup_scheduler.scheduler.add_job(
+    _prune_history, 'interval', hours=24,
+    id='history_cleanup', replace_existing=True,
+    next_run_time=datetime.now() + timedelta(seconds=60)
 )
 
 # Initialize API Manager. Pass the dependencies its routes need explicitly —
@@ -8711,6 +9559,83 @@ def safe_extractall(zipf, dest_dir, skip=None):
     if skip is not None:
         members = [info for info in zipf.infolist() if not skip(info.filename)]
     zipf.extractall(dest_dir, members)
+    # extractall() drops permissions; a launcher or bedrock_server restored
+    # without its execute bit cannot be started again.
+    for info in (members if members is not None else zipf.infolist()):
+        if not info.is_dir() and (info.external_attr >> 16) & 0o100:
+            path = Path(dest_dir) / info.filename
+            if path.is_file():
+                path.chmod(path.stat().st_mode | 0o111)
+
+
+class ServerBusy(Exception):
+    """A server's files cannot be worked on right now; the text says why."""
+
+
+@app.errorhandler(ServerBusy)
+def _server_busy_response(error):
+    return api_error(str(error), 409)
+
+
+@contextmanager
+def exclusive_server_files(server_id, reason, stop=False):
+    """
+    Hold a server's files for work done outside the job queue.
+
+    Takes the same per-server lock the job queue uses, so it cannot overlap a
+    backup, restore or delete, and keeps the server from being started until
+    the block ends.
+
+    Args:
+        reason: Completes "…while <reason> is in progress".
+        stop: Stop a running server first instead of refusing.
+
+    Raises ServerBusy (a 409 for the client) if a job holds the server, or if
+    it is running and stop is not set.
+    """
+    lock = job_manager.server_lock(server_id)
+    if not lock.acquire(blocking=False):
+        raise ServerBusy('Another task is working on this server. Try again when it has finished.')
+    try:
+        with server_manager.maintenance(server_id, reason):
+            instance = server_manager.servers.get(server_id)
+            if stop:
+                server_manager.stop_and_wait(server_id)
+            elif instance and instance.is_running():
+                raise ServerBusy('The server must be stopped first')
+            yield
+    finally:
+        lock.release()
+
+
+def with_exclusive_server_files(reason):
+    """Route decorator form of exclusive_server_files(); goes under
+    @server_access_required."""
+    def decorator(f):
+        @wraps(f)
+        def wrapper(server_id, *args, **kwargs):
+            with exclusive_server_files(server_id, reason):
+                return f(server_id, *args, **kwargs)
+        return wrapper
+    return decorator
+
+
+@contextmanager
+def replacing_file(dest_path):
+    """
+    Yield a temporary path beside dest_path and move it into place at the end.
+
+    Whatever dest_path held survives a failed or rejected write: the move is
+    skipped if the block raises or has removed the temporary file.
+    """
+    dest_path = Path(dest_path)
+    tmp_path = dest_path.with_name(f'.{uuid.uuid4().hex}.part')
+    try:
+        yield tmp_path
+        if tmp_path.exists():
+            os.replace(tmp_path, dest_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def reject_if_not_zip(saved_path):
@@ -8723,6 +9648,14 @@ def reject_if_not_zip(saved_path):
         Path(saved_path).unlink(missing_ok=True)
         return api_error('Uploaded file is not a valid ZIP/JAR archive', 400)
     return None
+
+
+def _upload_is_zip(upload):
+    """Whether an upload that has not been saved yet is a ZIP/JAR archive."""
+    upload.stream.seek(0)
+    is_zip = zipfile.is_zipfile(upload.stream)
+    upload.stream.seek(0)
+    return is_zip
 
 
 # Magic-number signatures for the image types accepted for the branding favicon.
@@ -9280,6 +10213,11 @@ def api_mfa_verify_login():
     user = user_manager.get_user(temp_user_id)
     if not user:
         return api_error('User not found', 404)
+    # The account may have been locked or disabled since the password step, for
+    # one by wrong codes sent through another pending login.
+    if user_manager.is_login_blocked(temp_user_id):
+        session.clear()
+        return api_error('This account is locked or disabled. Try again later.', 401)
 
     verified = False
 
@@ -9346,6 +10284,11 @@ def _get_mfa_enroll_user():
     user = user_manager.get_user(user_id)
     if not user:
         return None, api_error('User not found', 404)
+    # An enrollment session is given out on the password alone. If MFA has been
+    # set up since, completing this one would replace the real second factor.
+    if user.get('mfaEnabled') or user_manager.is_login_blocked(user_id):
+        session.clear()
+        return None, api_error('This enrollment is no longer valid. Please log in again.', 400)
     return (user_id, user), None
 
 @app.route('/api/auth/mfa/enroll/setup', methods=['POST'])
@@ -9434,9 +10377,9 @@ def api_create_user():
     if not group_manager.get_group(group_id):
         return api_error('Invalid group', 400)
 
-    # Same rule as api_update_user_group: only an admin may mint an admin.
-    if group_manager.is_admin_group(group_id) and not _actor_is_admin():
-        return api_error('Only an administrator can create a user in an admin group', 403)
+    denied = _group_assign_denied(group_id)
+    if denied:
+        return denied
 
     user_id, message = user_manager.create_user(username, password, group_id, email)
 
@@ -9467,12 +10410,42 @@ def _admin_target_denied(user_id):
     panel.users.manage is a delegable permission, so on its own it must not be
     enough to reset, edit or remove an administrator — that would make it a
     path to full admin (issue #95). Only another admin may touch an admin.
+
+    The same goes for an account that holds a permission the caller does not:
+    resetting its password would be a way to use that permission.
     """
     if _actor_is_admin():
         return None
     target = user_manager.get_user(user_id)
-    if target and group_manager.is_admin_group(target.get('groupId')):
+    if not target:
+        return None
+    if group_manager.is_admin_group(target.get('groupId')):
         return api_error('Only an administrator can modify an administrator account', 403)
+    if _group_exceeds_actor(target.get('groupId')):
+        return api_error('This account has permissions you do not hold', 403)
+    return None
+
+def _group_exceeds_actor(group_id):
+    """True if a group holds a permission the caller lacks.
+
+    The default group never counts: every new account lands in it, so handling
+    its members is what panel.users.manage is for.
+    """
+    if _actor_is_admin() or not group_id or group_id == group_manager.get_default_group_id():
+        return False
+    _, actor = get_current_user()
+    return any(group_manager.has_permission(group_id, p)
+               and not user_manager.user_has_permission(actor, p)
+               for p in group_manager.ALL_PERMISSIONS)
+
+def _group_assign_denied(group_id):
+    """Error response if the caller may not put a user in this group, else None."""
+    if _actor_is_admin():
+        return None
+    if group_manager.is_admin_group(group_id):
+        return api_error('Only an administrator can assign an admin group', 403)
+    if _group_exceeds_actor(group_id):
+        return api_error('You cannot assign a group that holds permissions you do not', 403)
     return None
 
 @app.route('/api/admin/users/<user_id>/group', methods=['PUT'])
@@ -9488,11 +10461,12 @@ def api_update_user_group(user_id):
     if user_id == session.get('user_id'):
         return api_error('Cannot change your own group', 400)
 
-    # Only an admin may grant an admin (wildcard) group, so a delegated
-    # user-manager can't mint new admins through another account.
-    if group_manager.is_admin_group(group_id) and not _actor_is_admin():
-        return api_error('Only an administrator can assign an admin group', 403)
-    # ...and only an admin may move an existing admin out of one.
+    # A delegated user-manager can't mint admins, or hand out more than they
+    # hold, through another account...
+    denied = _group_assign_denied(group_id)
+    if denied:
+        return denied
+    # ...and only an admin may move an existing admin out of an admin group.
     denied = _admin_target_denied(user_id)
     if denied:
         return denied
@@ -9749,6 +10723,8 @@ def api_update_group(group_id):
     denied = _admin_group_denied(group_id)
     if not denied and permissions is not None:
         denied = _group_grant_error(permissions)
+    if not denied and data.get('isDefault'):
+        denied = _group_assign_denied(group_id)
     if denied:
         return denied
     priority = data.get('priority')
@@ -9796,7 +10772,7 @@ def api_set_default_group(group_id):
     # New registrations land in the default group, and admin-group accounts
     # skip the approval check in authenticate() — so making an admin group the
     # default is itself an admin-level decision.
-    denied = _admin_group_denied(group_id)
+    denied = _group_assign_denied(group_id)
     if denied:
         return denied
     if group_manager.set_default_group(group_id):
@@ -10006,14 +10982,15 @@ def api_approve_pending_action(action_id):
 
     Returns:
         200 api_success(executionResult=<what the replay returned>); 404 if
-        the action does not exist or has already been reviewed. Guarded by
-        'panel.approvals.manage'.
+        the action does not exist or has already been reviewed; 409 with the
+        reason if it could not be done, in which case it stays in the queue.
+        Guarded by 'panel.approvals.manage'.
 
     Side effects:
-        Marks the action approved, notifies the requester, and executes the
-        deferred work via _execute_approved_action() — which for a job-backed
-        action only *starts* it. Approving is idempotent: a repeat call is a
-        404 rather than a second execution (issue #92).
+        Executes the deferred work via _execute_approved_action() — which for
+        a job-backed action only *starts* it — then notifies the requester and
+        deletes the stored request. Approving is idempotent: a repeat call is
+        a 404 rather than a second execution (issue #92).
     """
     admin_id, _ = get_current_user()
     data = request.get_json(silent=True) or {}
@@ -10023,7 +11000,12 @@ def api_approve_pending_action(action_id):
     if not action:
         return api_error('Pending action not found or already reviewed', 404)
 
-    result = _execute_approved_action(action)
+    done, result = _execute_approved_action(action)
+    if not done:
+        pending_action_manager.reopen(action_id)
+        return api_error(f'{result} The request is still waiting for approval.', 409)
+    pending_action_manager.finish_approval(action)
+    _discard_held_request(action_id)
     return api_success(executionResult=result)
 
 @app.route('/api/admin/pending-actions/<action_id>/reject', methods=['POST'])
@@ -10041,8 +11023,9 @@ def api_reject_pending_action(action_id):
         been reviewed. Guarded by 'panel.approvals.manage'.
 
     Side effects:
-        Marks the action rejected and notifies the requester. Nothing is
-        executed, and the row is kept for the audit view.
+        Marks the action rejected, notifies the requester and deletes the
+        stored request with its uploads. Nothing is executed, and the row is
+        kept for the audit view.
     """
     admin_id, _ = get_current_user()
     data = request.get_json(silent=True) or {}
@@ -10051,42 +11034,41 @@ def api_reject_pending_action(action_id):
     action = pending_action_manager.reject(action_id, admin_id, note)
     if not action:
         return api_error('Pending action not found or already reviewed', 404)
+    _discard_held_request(action_id)
     return api_success()
+
+
+_NOT_STORED = ('This was requested before the panel kept such requests. '
+               'Reject it and ask the user to send it again.')
 
 
 def _execute_approved_action(action):
     """
-    Replay a queued action once an admin has approved it.
-
-    The counterpart of check_action_policy(): where that queued the request
-    instead of running it, this dispatches on the stored action type and
-    performs the work, on behalf of the user who originally asked.
+    Run a queued action once an admin has approved it.
 
     Args:
-        action: A pending_actions row — 'id', 'actionType', 'payload' (the
-            dict recorded at queue time), 'userId' (the original requester,
-            not the approving admin) and optional 'targetId' (the server,
-            used when the payload has no 'serverId').
+        action: A pending_actions row as PendingActionManager returns it.
 
     Returns:
-        A small dict describing the outcome, stored as the action's result
-        and shown to the admin — {'jobId': ...} for work handed to the job
-        queue, an action-specific flag such as {'deleted': True}, {'error':
-        ...} for a failure, or {'note': ...} for the action types that cannot
-        be replayed. Never raises: exceptions are logged and returned as
-        {'error': str(e)}.
+        (done, result): done is False if nothing was carried out, and result
+        is then the reason as text; otherwise a small dict shown to the admin,
+        such as {'jobId': ...} for work handed to the job queue. Never raises.
+    """
+    if action['payload'].get('held'):
+        return _replay_held_request(action)
+    result = _execute_unheld_action(action)
+    if result.get('error') or result.get('success') is False:
+        return False, result.get('error') or result.get('message') or 'It could not be done.'
+    return True, result
 
-    Side effects:
-        Depends entirely on the action type. serverDelete and backupCreate
-        submit jobs and return immediately (the work has only started when
-        this returns); serverEdit updates the row, dropping the immutable
-        keys id/created/owner/serverPath; serverLifecycle starts, stops,
-        restarts or kills the server; backupDelete unlinks the archive after
-        re-checking that it resolves inside BACKUPS_DIR; modManagement
-        renames or deletes the file under the server's mods/plugins folder.
-        fileUpload, mod 'upload' and playerManagement are deliberately not
-        replayed — the uploaded bytes are gone and the player state may have
-        moved on, so those return a note asking for re-submission.
+
+def _execute_unheld_action(action):
+    """
+    Run an action queued by a version that did not store the request yet.
+
+    Works from the payload alone, on behalf of the user who asked. Uploads and
+    player changes cannot be done this way. Returns a small dict describing the
+    outcome, with 'error' set if it failed. Never raises.
     """
     action_type = action['actionType']
     payload = action['payload']
@@ -10134,15 +11116,16 @@ def _execute_approved_action(action):
 
         if action_type == 'backupDelete':
             sid = payload.get('serverId', target_id)
-            backup_name = payload.get('backupName', '')
-            backup_path = (BACKUPS_DIR / sid / backup_name).resolve()
-            if str(backup_path).startswith(str(BACKUPS_DIR.resolve())) and backup_path.exists():
-                backup_path.unlink()
-                return {'deleted': True}
-            return {'error': 'Backup not found or invalid path'}
+            if payload.get('expired'):
+                return {'deleted': backup_scheduler._cleanup_old_backups(sid)}
+            backup_path = _find_backup(sid, payload.get('backupName', ''))
+            if not backup_path:
+                return {'error': 'Backup not found or invalid path'}
+            _delete_backup_file(backup_path)
+            return {'deleted': True}
 
         if action_type == 'fileUpload':
-            return {'note': 'File uploads must be re-submitted after approval.'}
+            return {'error': _NOT_STORED}
 
         if action_type == 'modManagement':
             sid = payload.get('serverId', target_id)
@@ -10169,7 +11152,7 @@ def _execute_approved_action(action):
                     mod_path.unlink()
                     return {'deleted': True}
             elif act == 'upload':
-                return {'note': 'Mod uploads must be re-submitted after approval.'}
+                return {'error': _NOT_STORED}
             elif act == 'modrinth_install':
                 body, status = _modrinth_download(
                     sid, payload.get('url', ''), fname, mod_type, payload.get('sha512', ''))
@@ -10179,9 +11162,9 @@ def _execute_approved_action(action):
             return {'error': f'Mod action {act} could not be completed'}
 
         if action_type == 'playerManagement':
-            return {'note': 'Player management actions must be re-submitted after approval.'}
+            return {'error': _NOT_STORED}
 
-        return {'note': f'Action type {action_type} executed.'}
+        return {'error': f'Unknown action type: {action_type}'}
 
     except Exception as e:
         app.logger.error(f'Error executing approved action {action["id"]}: {e}')
@@ -10216,13 +11199,11 @@ def api_public_servers():
     public_servers = []
     for s in servers:
         sid = s.get('id', '')
-        server_dir = SERVERS_DIR / sid if sid else None
-        managed = {}
-        if server_dir and server_dir.exists():
-            managed = server_manager._read_managed_conf(server_dir)
+        server_dir = Path(s['serverPath'])
+        managed = server_manager._read_managed_conf(server_dir) if server_dir.exists() else {}
         if managed.get('PublicVisible', 'true').lower() == 'false':
             continue
-        port = managed.get('Port', '25565')
+        port = s.get('port') or managed.get('Port', '25565')
         address = f'{game_hostname}:{port}' if game_hostname else ''
         owner_name = ''
         owner_id = s.get('owner')
@@ -10375,7 +11356,7 @@ def _generate_server_properties(custom_properties, server_name='A Minecraft Serv
     ]
     
     for key, value in sorted(default_properties.items()):
-        lines.append(f'{key}={value}')
+        lines.append(f'{_one_line(key)}={_one_line(value)}')
 
     return '\n'.join(lines) + '\n'
 
@@ -10423,7 +11404,10 @@ def create_server():
     a wizard-created one are provisioned by exactly the same code.
     """
     user_id, user = get_current_user()
-    return _provision_server(request.get_json() or {}, user_id, user)
+    data = request.get_json()
+    if not isinstance(data, dict):
+        return api_error('A JSON object is required', 400)
+    return _provision_server(data, user_id, user)
 
 
 def _provision_server(data, user_id, user):
@@ -10468,8 +11452,8 @@ def _provision_server(data, user_id, user):
         wizards need the serverId back immediately, and the work is only a
         row plus a local file copy.
     """
-    name = data.get('name', 'New Server')
-    server_path = data.get('serverPath', '')
+    name = str(data.get('name') or '').strip() or 'New Server'
+    server_path = data.get('serverPath') or ''
     # Reject server paths outside SERVERS_DIR — a user-controlled base directory
     # would let the per-server file routes read/write anywhere on disk (RCE).
     if server_path:
@@ -10484,14 +11468,25 @@ def _provision_server(data, user_id, user):
         conflict = server_path_conflict(server_path)
         if conflict:
             return api_error(f'That directory is already in use by server: {conflict}', 400)
-    java_args = data.get('javaArgs', DEFAULT_JAVA_ARGS)
-    category = data.get('category', 'unmodded')
+    java_args = data.get('javaArgs') or DEFAULT_JAVA_ARGS
+    category = data.get('category') or 'unmodded'
+    if category not in SERVER_CATEGORIES:
+        return api_error(f'category must be one of: {", ".join(SERVER_CATEGORIES)}', 400)
     executable = 'server.sh' if category == 'bedrock' else 'server.jar'
     server_engine = data.get('serverEngine')  # New: engine (paper, folia, etc.)
     server_type = data.get('serverType') or server_engine  # Backward compat
     version = data.get('version')
     download_jar = data.get('downloadJar', False)
-    server_properties = data.get('serverProperties', {})  # Server properties from form
+    server_properties = data.get('serverProperties') or {}  # Server properties from form
+    if not isinstance(server_properties, dict):
+        return api_error('serverProperties must be an object', 400)
+    if 'server-port' in server_properties and not _parse_port(server_properties['server-port']):
+        return api_error('server-port must be a number between 1 and 65535', 400)
+    # An admin may point a new server at a directory left behind by an old one;
+    # its server.properties is kept unless the request brings its own.
+    keeps_properties = bool(
+        server_path and not server_properties
+        and (Path(server_path) / 'server.properties').exists())
     
     # Check action policy for server creation
     is_admin = group_manager.is_admin_group(user.get('groupId'))
@@ -10507,7 +11502,7 @@ def _provision_server(data, user_id, user):
         # deploy (templates never carry a port) and every portless create
         # landed on the same one. Claim the first free port instead; it then
         # goes through the same duplicate check as a requested one (issue #119).
-        if server_properties and category != 'bedrock' and 'server-port' not in server_properties:
+        if category != 'bedrock' and not keeps_properties and 'server-port' not in server_properties:
             used_ports = server_manager.get_all_used_ports()
             free_port = next((p for p in range(25565, 65536) if str(p) not in used_ports), None)
             if free_port is None:
@@ -10515,14 +11510,9 @@ def _provision_server(data, user_id, user):
             server_properties = {**server_properties, 'server-port': str(free_port)}
 
         if 'server-port' in server_properties:
-            new_port = str(server_properties['server-port'])
-            existing_ports = server_manager.get_all_server_ports()
-
-            for other_server_id, port in existing_ports.items():
-                if port == new_port:
-                    other_server_config = server_manager.get_server_config(other_server_id)
-                    other_server_name = other_server_config.get('name', 'Unknown Server') if other_server_config else 'Unknown Server'
-                    return api_error(f'Port {new_port} is already in use by server: {other_server_name}', 400)
+            conflict = _find_port_conflict((_parse_port(server_properties['server-port']),))
+            if conflict:
+                return api_error(f'Port {conflict[0]} is already in use by server: {conflict[1]}', 400)
 
         # Create server locally. This is fast (DB row + a local JAR copy + a couple of
         # config files) and is invoked from several frontend wizards that expect a
@@ -10590,7 +11580,8 @@ def _provision_server(data, user_id, user):
 
         # Create eula.txt for convenience
         eula_path = server_dir / 'eula.txt'
-        eula_path.write_text('# By setting this to TRUE, you agree to the Minecraft EULA\neula=false\n')
+        if not eula_path.exists():
+            eula_path.write_text('# By setting this to TRUE, you agree to the Minecraft EULA\neula=false\n')
 
         # Create server.properties with the provided settings
         if server_properties:
@@ -10707,20 +11698,20 @@ def setup_bedrock_server(server_id):
     #
     # Checking here, before the thread starts, means a clash is a plain 400
     # rather than a failure buried in the progress feed after a ~100MB download.
-    def _port_or_none(value):
-        try:
-            port = int(str(value).strip())
-        except (TypeError, ValueError):
-            return None
-        return port if 1 <= port <= 65535 else None
-
-    port_v4 = _port_or_none(server_properties.get('server-port', 19132))
+    # Run again on an installed server this is an update: it keeps the ports and
+    # every setting the request does not mention.
+    is_update = (server_dir / 'bedrock_server').exists()
+    current_ports = server_manager.get_server_ports(server_id)
+    port_v4 = _parse_port(server_properties.get(
+        'server-port', current_ports.get('server-port', 19132)))
     if port_v4 is None:
         return api_error('server-port must be a number between 1 and 65535', 400)
 
     requested_v6 = server_properties.get('server-portv6')
+    if requested_v6 is None and str(port_v4) == current_ports.get('server-port'):
+        requested_v6 = current_ports.get('server-portv6')
     v6_derived = requested_v6 is None
-    port_v6 = _port_or_none(port_v4 + 1) if v6_derived else _port_or_none(requested_v6)
+    port_v6 = _parse_port(port_v4 + 1) if v6_derived else _parse_port(requested_v6)
     if port_v6 is None:
         # Say which port the caller actually has control over.
         return api_error(
@@ -10738,6 +11729,17 @@ def setup_bedrock_server(server_id):
         else:
             detail = ''
         return api_error(f'Port {port}{detail} is already in use by server: {owner}', 400)
+
+    if is_update:
+        held = _policy_gate(server_id, 'serverEdit', {'action': 'update Bedrock server'},
+                            'updated the Bedrock server of')
+        if held:
+            return held
+
+    # The worker checks this again; asked here too so that the usual case is a
+    # plain error instead of a failure in the progress feed.
+    with exclusive_server_files(server_id, 'the Bedrock setup'):
+        pass
 
     # Initialize progress
     jar_bucket.set_progress(progress_id, {
@@ -10973,8 +11975,7 @@ def setup_bedrock_server(server_id):
                 '',
             ]
             for key, value in bedrock_props.items():
-                # Strip control chars so a value can't inject extra properties lines
-                lines.append(f'{key}=' + re.sub(r'[\x00-\x1f\x7f]', '', str(value)))
+                lines.append(f'{key}={_one_line(value)}')
 
             # Re-check under the lock and write while still holding it. The
             # request-time check above happened before a multi-minute download,
@@ -10988,7 +11989,16 @@ def setup_bedrock_server(server_id):
                     raise Exception(
                         f'Port {port} was taken by server "{owner}" while this server '
                         f'was downloading. Delete this server and create it again on a free port.')
-                properties_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+                if is_update and properties_path.exists():
+                    keep = {'server-port', 'server-portv6', *server_properties}
+                    if 'white-list' in server_properties:
+                        keep.add('allow-list')
+                    if 'serverName' in data:
+                        keep.add('server-name')
+                    _set_properties_keys(
+                        properties_path, {k: v for k, v in bedrock_props.items() if k in keep})
+                else:
+                    properties_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
             
             # Update server config with the correct executable
             server_manager.update_server(server_id, executable='server.sh', version='latest')
@@ -11016,7 +12026,14 @@ def setup_bedrock_server(server_id):
                 error=f'Bedrock setup failed: {str(e)}',
             )
     
-    thread = threading.Thread(target=do_bedrock_setup, daemon=True)
+    def run_bedrock_setup():
+        try:
+            with exclusive_server_files(server_id, 'the Bedrock setup'):
+                do_bedrock_setup()
+        except ServerBusy as e:
+            jar_bucket.update_progress(progress_id, status='error', error=str(e))
+
+    thread = threading.Thread(target=run_bedrock_setup, daemon=True)
     thread.start()
 
     return api_success(progressId=progress_id, message='Starting Bedrock server setup...')
@@ -11031,15 +12048,16 @@ def import_server():
 
     Args:
         Multipart body: 'file' — a .zip of the server folder. Form fields:
-            'name' (default 'Imported Server'), 'executableName' (the JAR or
-            launcher inside the archive; auto-detected when blank),
+            'name' (blank takes the archive's own), 'executableName' (the
+            name of the JAR in the archive; auto-detected when blank),
             'javaArgs' (default DEFAULT_JAVA_ARGS), 'category' ('unmodded',
-            'modded' or 'bedrock'; default 'unmodded'), 'port' (default
-            '25565') and 'engine'.
+            'modded' or 'bedrock'; default 'unmodded'), 'port' (blank keeps
+            the archive's) and 'engine'.
 
     Returns:
         200 {'success': True, 'serverId': ...}, plus 'pendingApproval' and a
-        message when the serverCreate policy holds it for approval; 400 if
+        message when the serverCreate policy holds it for approval and
+        'warning' when its port was taken and it was given another; 400 if
         the upload is missing, is not a .zip, or the extraction/registration
         fails; 500 on an unexpected error.
 
@@ -11062,12 +12080,16 @@ def import_server():
     if not file.filename.endswith('.zip'):
         return api_error('File must be a ZIP archive', 400)
 
-    name = request.form.get('name', 'Imported Server')
+    name = request.form.get('name', '').strip()
     executable_name = request.form.get('executableName', '').strip()
     java_args = request.form.get('javaArgs', DEFAULT_JAVA_ARGS)
     category = request.form.get('category', 'unmodded')
-    port = request.form.get('port', '25565').strip()
+    port = request.form.get('port', '').strip() or None
     engine = request.form.get('engine', '').strip() or None
+    if category not in SERVER_CATEGORIES:
+        return api_error(f'category must be one of: {", ".join(SERVER_CATEGORIES)}', 400)
+    if port and not _parse_port(port):
+        return api_error('port must be a number between 1 and 65535', 400)
     
     # Check action policy for server creation
     is_admin = group_manager.is_admin_group(user.get('groupId'))
@@ -11095,6 +12117,10 @@ def import_server():
         
         if success:
             response = {'success': True, 'serverId': result}
+            port_note = server_manager.settle_port(result, port)
+            if port_note:
+                response['warning'] = port_note
+            name = (server_manager.get_server_config(result) or {}).get('name', name)
             if not approved:
                 response['pendingApproval'] = True
                 response['message'] = 'Server imported and pending admin approval'
@@ -11118,11 +12144,12 @@ def import_server():
 @limiter.limit("5 per 15 minutes")
 def import_world(server_id):
     """
-    Import a world ZIP into an existing server as its world/ folder.
+    Import a world ZIP into an existing server as its world folder, the one
+    named by level-name in server.properties.
 
-    Handles the three shapes uploads come in: level.dat at the archive root,
-    a nested directory containing level.dat, or a single top-level directory
-    taken as the world when no level.dat is found.
+    level.dat may sit at the archive root or in a folder at any depth. With
+    several candidates the one named like the server's world wins, then the
+    shallowest that is not a separate Nether/End folder.
 
     Args:
         server_id: Target server (path param).
@@ -11131,18 +12158,17 @@ def import_world(server_id):
     Returns:
         200 api_success(); 400 for a missing/non-zip file, a corrupt archive,
         a ZIP whose members fail containment validation, or one with no
-        locatable world; 404 if the server does not exist; 500 otherwise.
+        locatable world; 404 if the server does not exist; 409 if it is
+        running or another task holds it; 500 otherwise. Subject to the
+        fileUpload policy.
 
     Side effects:
-        **Destructive** — an existing world/ directory is deleted outright
-        before the import is written, and there is no undo. Should only be
-        run against a stopped server; the world is not hot-swappable and a
-        running server holds the region files open. Every member is checked
-        with validate_zip_members() before anything is written (issue #14),
-        so traversal, absolute and symlink members are rejected while the
-        target is still empty. The upload lands in uploads/ and is removed in
-        a finally block; the scratch directory _world_import_tmp/ is created
-        inside the server folder and cleaned up on all paths.
+        **Destructive** — the existing world is replaced and there is no undo.
+        That happens last: the archive is checked, unpacked to a scratch
+        directory inside the server folder and searched for level.dat first,
+        and the old world is moved aside until the new one is in place. The
+        upload lands in uploads/; both it and the scratch directory are
+        removed on all paths.
     """
     if 'file' not in request.files:
         return api_error('No file uploaded', 400)
@@ -11155,7 +12181,25 @@ def import_world(server_id):
     if not server_config:
         return api_error('Server not found', 404)
 
+    try:
+        world_dir = _world_directory(server_id)
+    except ValueError as e:
+        return api_error(str(e), 400)
+    if not _upload_is_zip(file):
+        return api_error('Invalid or corrupted ZIP file', 400)
+    held = _policy_gate(server_id, 'fileUpload',
+                        {'action': 'import world', 'filename': file.filename},
+                        f'imported the world "{file.filename}" into')
+    if held:
+        return held
+    return _import_world(server_id, file, server_config, world_dir)
+
+
+@with_exclusive_server_files('a world import')
+def _import_world(server_id, file, server_config, world_dir):
+    """Replace a stopped server's world with an uploaded ZIP; see import_world()."""
     server_path = Path(server_config['serverPath']).resolve()
+    scratch = server_path / f'{RESTORE_STAGING_PREFIX}{uuid.uuid4().hex}'
     filename = secure_filename(file.filename)
     # Unique per request: two uploads of e.g. "world.zip" used to share one
     # temp file and overwrite — or delete — each other's.
@@ -11164,77 +12208,34 @@ def import_world(server_id):
     try:
         file.save(str(temp_path))
 
+        unpacked = scratch / 'new'
+        unpacked.mkdir(parents=True)
         with zipfile.ZipFile(temp_path, 'r') as zipf:
-            _infos = zipf.infolist()
-            names = [i.filename for i in _infos]
+            try:
+                safe_extractall(zipf, unpacked)
+            except ValueError as e:
+                return api_error(f'Invalid ZIP: {e}', 400)
 
-            # Determine the structure of the world ZIP
-            top_level_items = set()
-            for n in names:
-                part = n.split('/')[0]
-                if part:
-                    top_level_items.add(part)
+        candidates = [p.parent for p in unpacked.rglob('level.dat') if p.is_file()]
+        if not candidates:
+            return api_error('Could not locate a valid world in the ZIP (level.dat not found)', 400)
+        # A Spigot/Paper backup has world, world_nether and world_the_end side
+        # by side, each with a level.dat of its own.
+        imported = min(candidates, key=lambda p: (
+            p.name != world_dir.name,
+            p.name.endswith(('_nether', '_the_end')),
+            len(p.parts), p.name))
 
-            if 'level.dat' in names:
-                # World files are at ZIP root → extract into world/ subfolder
-                world_dir = server_path / 'world'
-                # Reject traversal/symlink members and members whose resolved
-                # target would land outside world_dir (issue #14) — and do it
-                # before the existing world is removed, so a rejected archive
-                # costs the operator nothing (issue #99).
-                try:
-                    validate_zip_members(zipf, world_dir)
-                except ValueError as e:
-                    return api_error(f'Invalid ZIP: {e}', 400)
-                if world_dir.exists():
-                    shutil.rmtree(world_dir)
-                world_dir.mkdir()
-                for member in names:
-                    if member.endswith('/'):
-                        continue
-                    target = world_dir / member
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with zipf.open(member) as src, open(target, 'wb') as dst:
-                        shutil.copyfileobj(src, dst)
-            else:
-                # Extract to a temp directory, then locate the world folder
-                tmp_dir = server_path / '_world_import_tmp'
-                if tmp_dir.exists():
-                    shutil.rmtree(tmp_dir)
-                tmp_dir.mkdir()
-                try:
-                    validate_zip_members(zipf, tmp_dir)
-                except ValueError as e:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
-                    return api_error(f'Invalid ZIP: {e}', 400)
-                for _info in _infos:
-                    if not _info.filename.endswith('/'):
-                        zipf.extract(_info, tmp_dir)
-
-                # Find a directory that contains level.dat
-                world_found = None
-                for candidate in tmp_dir.iterdir():
-                    if candidate.is_dir() and (candidate / 'level.dat').exists():
-                        world_found = candidate
-                        break
-
-                if world_found:
-                    target_world = server_path / 'world'
-                    if target_world.exists():
-                        shutil.rmtree(target_world)
-                    shutil.move(str(world_found), str(target_world))
-                elif len(top_level_items) == 1:
-                    # Single top-level directory — use it as the world
-                    single = tmp_dir / list(top_level_items)[0]
-                    target_world = server_path / 'world'
-                    if target_world.exists():
-                        shutil.rmtree(target_world)
-                    shutil.move(str(single), str(target_world))
-                else:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
-                    return api_error('Could not locate a valid world in the ZIP (level.dat not found)', 400)
-
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+        old_world = scratch / 'old'
+        world_dir.parent.mkdir(parents=True, exist_ok=True)
+        if world_dir.exists():
+            world_dir.rename(old_world)
+        try:
+            imported.rename(world_dir)
+        except OSError:
+            if old_world.exists():
+                old_world.rename(world_dir)
+            raise
 
         return api_success()
     except zipfile.BadZipFile:
@@ -11242,14 +12243,14 @@ def import_world(server_id):
     except Exception as e:
         return api_error(str(e), 500)
     finally:
-        if temp_path.exists():
-            temp_path.unlink()
+        temp_path.unlink(missing_ok=True)
+        shutil.rmtree(scratch, ignore_errors=True)
 
 @app.route('/api/servers/<server_id>/upload-jar', methods=['POST'])
 @server_access_required
 @limiter.limit("10 per 15 minutes")
 def upload_custom_jar(server_id):
-    """Upload a custom JAR file for a server"""
+    """Upload a custom JAR file for a server. Subject to the fileUpload policy."""
     if 'file' not in request.files:
         return api_error('No file uploaded', 400)
 
@@ -11263,7 +12264,20 @@ def upload_custom_jar(server_id):
 
     if server_config.get('category') == 'bedrock':
         return api_error('Bedrock servers do not use a JAR file', 400)
+    if not _upload_is_zip(file):
+        return api_error('Uploaded file is not a valid ZIP/JAR archive', 400)
 
+    held = _policy_gate(server_id, _file_policies(server_config['serverPath'], 'server.jar'),
+                        {'action': 'replace server JAR', 'filename': file.filename},
+                        f'uploaded the server JAR "{file.filename}" to')
+    if held:
+        return held
+    return _install_custom_jar(server_id, file, server_config)
+
+
+@with_exclusive_server_files('a JAR upload')
+def _install_custom_jar(server_id, file, server_config):
+    """Make an uploaded JAR a stopped server's server.jar."""
     # The panel always launches server.jar — update_server() pins the
     # executable to that name — so the upload has to land under it. Saving it
     # under its own name left the server with a JAR it never ran (issue #110).
@@ -11298,7 +12312,7 @@ def get_server(server_id):
 
     instance = server_manager.servers.get(server_id)
     is_running = instance is not None and instance.is_running()
-    status = instance.get_status().value if instance else ServerStatus.STOPPED.value
+    status = server_manager.status_of(server_id)
 
     # Enrich with managed.conf Engine/Version (authoritative source)
     server_dir = Path(config.get('serverPath', ''))
@@ -11321,28 +12335,49 @@ def get_server(server_id):
 @app.route('/api/servers/<server_id>', methods=['PUT'])
 @server_access_required
 def update_server(server_id):
-    """Update a server's configuration"""
-    user_id, user = get_current_user()
-    data = request.get_json()
+    """
+    Update a server's configuration. Subject to the serverEdit policy.
 
-    # Don't allow updating certain fields
-    data.pop('id', None)
-    data.pop('created', None)
-    data.pop('owner', None)
-    data.pop('serverPath', None)
-    # Approval is granted only through /api/admin/servers/<id>/approve.
-    data.pop('approved', None)
+    JSON body: any of the fields GET returns; the edit form sends all of them.
+    Only those that differ from the current settings are applied, so that is
+    also all an approver sees and all that a later approval changes. Memory and
+    CPU limits take effect at the server's next start, the rest at once.
+    """
+    _user_id, user = get_current_user()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return api_error('A JSON object is required', 400)
+    if 'name' in data and not str(data['name'] or '').strip():
+        return api_error('Server name is required', 400)
+    if 'category' in data and data['category'] not in SERVER_CATEGORIES:
+        return api_error(f'category must be one of: {", ".join(SERVER_CATEGORIES)}', 400)
+
+    current = server_manager.get_server_config(server_id)
+    server_dir = Path(current['serverPath'])
+    managed = server_manager._read_managed_conf(server_dir) if server_dir.exists() else {}
+    current['publicModsDownload'] = managed.get('PublicModsDownload', 'true').lower() != 'false'
+    shown = {'serverType': managed.get('Engine'), 'version': managed.get('Version')}  # as GET has them
+    # Approval is granted only through /api/admin/servers/<id>/approve, and the
+    # launch file name follows from the category.
+    fixed = ('created', 'owner', 'serverPath', 'approved', 'executable')
+    changes = {k: v for k, v in data.items()
+               if k in current and k not in fixed and v != current[k] and not (v and v == shown.get(k))}
+    # managed.conf keeps an AutoStart of its own, which the edit form prefers.
+    if 'autoStart' in data and 'AutoStart' in managed:
+        if bool(data['autoStart']) != (managed['AutoStart'].lower() == 'true'):
+            changes['autoStart'] = data['autoStart']
+    if not changes:
+        return api_success()
 
     def do_update():
-        if server_manager.update_server(server_id, **data):
+        if server_manager.update_server(server_id, **changes):
             return jsonify({'success': True}), 200
         return api_error('Server not found', 404)
 
-    cfg = server_manager.get_server_config(server_id)
-    server_name = cfg.get('name', server_id) if cfg else server_id
+    server_name = current['name']
     result, status = check_action_policy(
-        'serverEdit', user, data, target_id=server_id,
-        execute_fn=do_update,
+        'serverEdit', user, {'action': 'edit settings', **changes, 'serverName': server_name},
+        target_id=server_id, execute_fn=do_update, replay_json=changes,
         description=f'{user.get("username","Unknown")} edited server "{server_name}".')
     return jsonify(result) if isinstance(result, dict) else result, status
 
@@ -11530,13 +12565,16 @@ def update_managed_conf(server_id):
     if not server_config:
         return api_error('Server not found', 404)
 
+    changes = {field: value for field, value in data.items()
+               if field in server_manager.MANAGED_CONF_REQUIRED_FIELDS or field == 'EULAAcceptedAt'}
+    held = _policy_gate(server_id, 'serverEdit', {'action': 'edit managed.conf', **changes},
+                        'edited managed.conf of')
+    if held:
+        return held
+
     server_dir = Path(server_config.get('serverPath', ''))
     managed_conf = server_manager._read_managed_conf(server_dir)
-
-    # Update provided fields
-    for field, value in data.items():
-        if field in server_manager.MANAGED_CONF_REQUIRED_FIELDS or field == 'EULAAcceptedAt':
-            managed_conf[field] = value
+    managed_conf.update(changes)
 
     server_manager._write_managed_conf(server_dir, managed_conf)
 
@@ -11588,6 +12626,13 @@ def save_canned_commands(server_id):
 
     conf_data = {'autoExecute': auto_execute, 'commands': commands}
     conf_path = server_path / 'canned_commands.conf'
+    held = _policy_gate(
+        server_id, 'serverEdit',
+        {'action': 'edit quick commands', 'autoExecute': auto_execute,
+         'commands': _preview('\n'.join(f'{c["cmdName"]}: {c["cmd"]}' for c in commands))},
+        'edited the quick commands of', replaces=conf_path)
+    if held:
+        return held
     try:
         conf_path.write_text(json.dumps(conf_data, indent=2), encoding='utf-8')
         return api_success()
@@ -11607,6 +12652,8 @@ def change_server_version(server_id):
       Downgrades are allowed but include a warning in the response.
       Upgrades are capped at MC_LEGACY_MAX (1.21.11).
       Cannot cross to the modern era — create a new server instead.
+
+    Subject to the serverEdit policy.
     """
     data = request.get_json()
 
@@ -11622,9 +12669,14 @@ def change_server_version(server_id):
     if not server_config:
         return api_error('Server not found', 404)
 
+    if server_config.get('category') == 'bedrock':
+        # This route only swaps server.jar; for Bedrock it used to record the
+        # new version and leave the old build in place.
+        return api_error('Changing the version of a Bedrock server is not supported here', 400)
+
     server_dir = Path(server_config.get('serverPath', ''))
     managed_conf = server_manager._read_managed_conf(server_dir)
-    current_version = managed_conf.get('Version', server_config.get('version', ''))
+    current_version = managed_conf.get('Version') or server_config.get('version') or ''
 
     current_modern = mc_version_is_modern(current_version)
     new_modern = mc_version_is_modern(new_version)
@@ -11642,6 +12694,24 @@ def change_server_version(server_id):
         return api_error(
             f'Legacy servers cannot be upgraded beyond {MC_LEGACY_MAX} within the legacy tier. '
             f'Select a modern (26.1+) version to migrate to the new world format.', 400)
+
+    held = _policy_gate(server_id, 'serverEdit',
+                        {'action': 'change version', 'from': current_version, 'to': new_version},
+                        f'changed the version from {current_version} to {new_version} on')
+    if held:
+        return held
+    return _apply_version_change(server_id, new_version, current_version)
+
+
+@with_exclusive_server_files('a version change')
+def _apply_version_change(server_id, new_version, current_version):
+    """Back up a stopped server, swap its server.jar and record the new version.
+    The caller has checked that the change is allowed."""
+    server_config = server_manager.get_server_config(server_id)
+    server_dir = Path(server_config['serverPath'])
+    managed_conf = server_manager._read_managed_conf(server_dir)
+    current_modern = mc_version_is_modern(current_version)
+    new_modern = mc_version_is_modern(new_version)
 
     # --- Determine warnings (informational only; these do NOT block the change) ---
     # world_conversion_warning: ONLY a Legacy -> Modern crossing triggers the one-way
@@ -11664,11 +12734,6 @@ def change_server_version(server_id):
             f'loss or world corruption. A backup has been created automatically.'
         )
 
-    # Check if server is running
-    instance = server_manager.servers.get(server_id)
-    if instance and instance.is_running():
-        return api_error('Server must be stopped before changing version', 400)
-    
     # Always create a safety backup before changing versions. World conversions
     # (Legacy -> Modern) are one-way and downgrades can corrupt data, so a backup
     # is mandatory — if it fails, abort the version change.
@@ -11678,32 +12743,17 @@ def change_server_version(server_id):
         backup_dir.mkdir(parents=True, exist_ok=True)
 
         timestamp = datetime.now().strftime('%Y-%m-%dT%H-%M-%S')
-        backup_name = f'pre-version-change-{timestamp}.zip'
+        backup_name = unused_backup_name(backup_dir, f'pre-version-change-{timestamp}.zip')
         backup_path = backup_dir / backup_name
 
-        # Create the backup
-        with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED,
-                             compresslevel=6) as zipf:
-            file_count = 0
-            for root, dirs, files in os.walk(server_dir):
-                for file in files:
-                    file_path = Path(root) / file
-                    arcname = file_path.relative_to(server_dir)
-                    zipf.write(file_path, arcname)
-                    file_count += 1
-            zipf.writestr('backup_manifest.json', json.dumps({
-                'type': 'full', 'created': timestamp, 'file_count': file_count
-            }))
-
-        bk_size = backup_path.stat().st_size
-        ok, checksum, _ = verify_backup_file(backup_path)
+        bk_size, checksum = write_server_backup(server_dir, backup_path)
         backup_scheduler._log_backup_event(server_id, {
             'type': 'pre-version-change',
             'backupName': backup_name,
             'size': bk_size,
             'is_incremental': False,
             'compressionLevel': 6,
-            'verified': ok,
+            'verified': True,
             'checksum': checksum,
             'success': True
         })
@@ -11713,22 +12763,19 @@ def change_server_version(server_id):
     # Copy the new version JAR into the server directory (download first if needed)
     engine = managed_conf.get('Engine', server_config.get('serverType', 'vanilla'))
     server_type = engine.lower() if engine else 'vanilla'
-    is_bedrock = server_config.get('category') == 'bedrock'
-    executable = server_config.get('executable', 'server.sh' if is_bedrock else 'server.jar')
-    jar_dest = server_dir / executable
+    jar_dest = server_dir / 'server.jar'
 
-    if not is_bedrock:
-        # Try local copy first; if the JAR isn't cached, download it from upstream
+    # Try local copy first; if the JAR isn't cached, download it from upstream
+    jar_ok, jar_msg = jar_manager.copy_jar_to_server(server_type, new_version, jar_dest)
+    if not jar_ok:
+        dl_result = jar_bucket.download_jar(server_type, new_version)
+        if not dl_result.get('success'):
+            return api_error(
+                f'Failed to download {server_type} {new_version} JAR: {dl_result.get("error", "Unknown error")}', 500)
+        # Now copy the freshly-downloaded JAR
         jar_ok, jar_msg = jar_manager.copy_jar_to_server(server_type, new_version, jar_dest)
         if not jar_ok:
-            dl_result = jar_bucket.download_jar(server_type, new_version)
-            if not dl_result.get('success'):
-                return api_error(
-                    f'Failed to download {server_type} {new_version} JAR: {dl_result.get("error", "Unknown error")}', 500)
-            # Now copy the freshly-downloaded JAR
-            jar_ok, jar_msg = jar_manager.copy_jar_to_server(server_type, new_version, jar_dest)
-            if not jar_ok:
-                return api_error(f'Downloaded JAR but failed to copy to server: {jar_msg}', 500)
+            return api_error(f'Downloaded JAR but failed to copy to server: {jar_msg}', 500)
 
     # Update version in DB and managed.conf
     server_manager.update_server(server_id, version=new_version)
@@ -11916,7 +12963,13 @@ def list_files(server_id):
     files = []
     try:
         for item in full_path.iterdir():
-            stat = item.stat()
+            try:
+                stat = item.stat()
+            except OSError:
+                try:
+                    stat = item.lstat()  # a link whose target is gone
+                except OSError:
+                    continue             # deleted while listing
             files.append({
                 'name': item.name,
                 'isDirectory': item.is_dir(),
@@ -11940,19 +12993,23 @@ def read_server_file(server_id):
 
     full_path = server_path / requested_path
 
-    if not full_path.exists():
+    if not full_path.is_file():
         return api_error('File not found', 404)
+    if full_path.stat().st_size > MAX_EDITABLE_FILE_BYTES:
+        return api_error('This file is too large to open in the editor. Download it instead.', 413)
 
     try:
         content = full_path.read_text(encoding='utf-8')
         return api_success({'content': content})
+    except UnicodeDecodeError:
+        return api_error('This is not a text file', 415)
     except Exception as e:
         return api_error(str(e), 500)
 
 @app.route('/api/servers/<server_id>/files/write', methods=['POST'])
 @server_access_required
 def write_server_file(server_id):
-    """Write file content"""
+    """Write file content. Subject to the policies in _file_policies()."""
     data = request.get_json()
     file_path = data.get('path', '')
     content = data.get('content', '')
@@ -11962,6 +13019,11 @@ def write_server_file(server_id):
         return api_error('Access denied', 403)
 
     full_path = server_path / file_path
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': 'edit file', 'path': file_path, 'content': _preview(content)},
+                        f'edited "{file_path}" on', replaces=full_path)
+    if held:
+        return held
 
     try:
         full_path.write_text(content, encoding='utf-8')
@@ -12057,6 +13119,11 @@ def write_nbt_file(server_id):
         return api_error('Access denied', 403)
 
     full_path = server_path / file_path
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': 'edit NBT file', 'path': file_path},
+                        f'edited "{file_path}" on', replaces=full_path)
+    if held:
+        return held
 
     try:
         nbt_editor.compression = compression
@@ -12080,6 +13147,12 @@ def update_nbt_value(server_id):
         return api_error('Access denied', 403)
 
     full_path = server_path / file_path
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': 'change NBT value', 'path': file_path,
+                         'tag': _preview(tag_path, 500), 'value': _preview(new_value)},
+                        f'edited "{file_path}" on')
+    if held:
+        return held
 
     try:
         nbt_data = nbt_editor.read_file(full_path)
@@ -12104,6 +13177,12 @@ def add_nbt_tag(server_id):
         return api_error('Access denied', 403)
 
     full_path = server_path / file_path
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': 'add NBT tag', 'path': file_path,
+                         'parent': _preview(parent_path, 500), 'tag': _preview(new_tag)},
+                        f'edited "{file_path}" on')
+    if held:
+        return held
 
     try:
         nbt_data = nbt_editor.read_file(full_path)
@@ -12127,6 +13206,12 @@ def delete_nbt_tag(server_id):
         return api_error('Access denied', 403)
 
     full_path = server_path / file_path
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': 'delete NBT tag', 'path': file_path,
+                         'tag': _preview(tag_path, 500)},
+                        f'edited "{file_path}" on')
+    if held:
+        return held
 
     try:
         nbt_data = nbt_editor.read_file(full_path)
@@ -12221,6 +13306,23 @@ def _safe_message_target(target):
     if re.match(r'^[A-Za-z0-9_][A-Za-z0-9_ ]{0,31}$', target):
         return target
     return None
+
+
+def _run_player_action(server_id, payload, execute_fn, description):
+    """Run a player-management change under the playerManagement policy.
+
+    payload describes the change for an approver; description completes
+    "<username> … on <server>".
+    """
+    _, user = get_current_user()
+    cfg = server_manager.get_server_config(server_id) or {}
+    server_name = cfg.get('name', server_id)
+    result, status = check_action_policy(
+        'playerManagement', user,
+        {'serverId': server_id, 'serverName': server_name, **payload},
+        target_id=server_id, execute_fn=execute_fn,
+        description=f'{user.get("username", "Unknown")} {description} on "{server_name}".')
+    return jsonify(result) if isinstance(result, dict) else result, status
 
 
 def _name_from_json_by_uuid(server_path, filename, uuid):
@@ -12594,6 +13696,7 @@ def get_player_stats(server_id, uuid):
 
 @app.route('/api/servers/<server_id>/players/<uuid>/inventory', methods=['GET'])
 @server_access_required
+@_nbt_serialized
 def get_player_inventory(server_id, uuid):
     """Extract inventory, armor and ender chest from player NBT data"""
     server_path = server_manager.get_server_path(server_id)
@@ -12620,11 +13723,20 @@ def get_player_inventory(server_id, uuid):
         nbt_data = nbt_editor.read_file(player_dat)
         nbt_json = nbt_editor.to_dict(nbt_data)
 
+        inventory = nbt_json.get('Inventory') or []
+        # A player's armor and off-hand are inventory slots up to 1.21.4 and
+        # entries of 'equipment' from 1.21.5 on.
+        equipment = nbt_json.get('equipment') or {}
+        worn = [equipment.get(slot) for slot in ('head', 'chest', 'legs', 'feet')]
+        armor = [i for i in worn if i] or [i for i in inventory if i.get('Slot') in (100, 101, 102, 103)]
+        offhand = ([equipment['offhand']] if equipment.get('offhand')
+                   else [i for i in inventory if i.get('Slot') == -106])
+
         return api_success({
-            'inventory': nbt_json.get('Inventory', []),
-            'armor': nbt_json.get('ArmorItems', []),
-            'enderChest': nbt_json.get('EnderItems', []),
-            'offhand': nbt_json.get('OffhandItem', []),
+            'inventory': [i for i in inventory if i.get('Slot') not in (100, 101, 102, 103, -106)],
+            'armor': armor,
+            'enderChest': nbt_json.get('EnderItems') or [],
+            'offhand': offhand,
             'health': nbt_json.get('Health'),
             'food': nbt_json.get('foodLevel'),
             'xpLevel': nbt_json.get('XpLevel'),
@@ -12673,38 +13785,43 @@ def ban_ip(server_id):
     server_path = server_manager.get_server_path(server_id)
     banned_ips_file = server_path / 'banned-ips.json'
 
-    # Running server: ban-ip live via console (kicks matching players and lets the
-    # server persist banned-ips.json itself; a file edit wouldn't apply until restart).
-    inst = _running_instance(server_id)
-    if inst:
-        cmd = f'ban-ip {ip_address} {_safe_console_text(reason)}'.strip()
-        inst.send_command(cmd)
-        return jsonify({'success': True, 'message': f'{ip_address} has been banned (applied live)'})
+    def do_ban():
+        # Running server: ban-ip live via console (kicks matching players and lets the
+        # server persist banned-ips.json itself; a file edit wouldn't apply until restart).
+        inst = _running_instance(server_id)
+        if inst:
+            cmd = f'ban-ip {ip_address} {_safe_console_text(reason)}'.strip()
+            inst.send_command(cmd)
+            return jsonify({'success': True, 'message': f'{ip_address} has been banned (applied live)'}), 200
 
-    try:
-        banned_ips = []
-        if banned_ips_file.exists():
-            with open(banned_ips_file, 'r') as f:
-                banned_ips = json.load(f)
+        try:
+            banned_ips = []
+            if banned_ips_file.exists():
+                with open(banned_ips_file, 'r') as f:
+                    banned_ips = json.load(f)
 
-        for entry in banned_ips:
-            if entry.get('ip') == ip_address:
-                return api_error(f'{ip_address} is already banned', 400)
+            for entry in banned_ips:
+                if entry.get('ip') == ip_address:
+                    return api_error(f'{ip_address} is already banned', 400)
 
-        banned_ips.append({
-            'ip': ip_address,
-            'created': datetime.now().strftime('%Y-%m-%d %H:%M:%S +0000'),
-            'source': 'MServer',
-            'expires': expires,
-            'reason': reason
-        })
+            banned_ips.append({
+                'ip': ip_address,
+                'created': datetime.now().strftime('%Y-%m-%d %H:%M:%S +0000'),
+                'source': 'MServer',
+                'expires': expires,
+                'reason': reason
+            })
 
-        with open(banned_ips_file, 'w') as f:
-            json.dump(banned_ips, f, indent=2)
+            with open(banned_ips_file, 'w') as f:
+                json.dump(banned_ips, f, indent=2)
 
-        return jsonify({'success': True, 'message': f'{ip_address} has been banned'})
-    except Exception as e:
-        return api_error(str(e), 500)
+            return jsonify({'success': True, 'message': f'{ip_address} has been banned'}), 200
+        except Exception as e:
+            return api_error(str(e), 500)
+
+    return _run_player_action(
+        server_id, {'action': 'ban_ip', 'ip': ip_address, 'reason': reason}, do_ban,
+        f'banned the IP address {ip_address}')
 
 @app.route('/api/servers/<server_id>/players/banned-ips/<path:ip_address>', methods=['DELETE'])
 @server_access_required
@@ -12716,31 +13833,36 @@ def unban_ip(server_id, ip_address):
     server_path = server_manager.get_server_path(server_id)
     banned_ips_file = server_path / 'banned-ips.json'
 
-    # Running server: pardon-ip live via console (server persists banned-ips.json itself).
-    inst = _running_instance(server_id)
-    if inst and re.match(r'^[\d\.\:a-fA-F\*]+$', ip_address or ''):
-        inst.send_command(f'pardon-ip {ip_address}')
-        return jsonify({'success': True, 'message': f'{ip_address} has been unbanned (applied live)'})
+    def do_unban():
+        # Running server: pardon-ip live via console (server persists banned-ips.json itself).
+        inst = _running_instance(server_id)
+        if inst and re.match(r'^[\d\.\:a-fA-F\*]+$', ip_address or ''):
+            inst.send_command(f'pardon-ip {ip_address}')
+            return jsonify({'success': True, 'message': f'{ip_address} has been unbanned (applied live)'}), 200
 
-    try:
-        if not banned_ips_file.exists():
-            return api_error('Banned IPs file not found', 404)
+        try:
+            if not banned_ips_file.exists():
+                return api_error('Banned IPs file not found', 404)
 
-        with open(banned_ips_file, 'r') as f:
-            banned_ips = json.load(f)
+            with open(banned_ips_file, 'r') as f:
+                banned_ips = json.load(f)
 
-        original_len = len(banned_ips)
-        banned_ips = [e for e in banned_ips if e.get('ip') != ip_address]
+            original_len = len(banned_ips)
+            banned_ips = [e for e in banned_ips if e.get('ip') != ip_address]
 
-        if len(banned_ips) == original_len:
-            return api_error('IP not found in ban list', 404)
+            if len(banned_ips) == original_len:
+                return api_error('IP not found in ban list', 404)
 
-        with open(banned_ips_file, 'w') as f:
-            json.dump(banned_ips, f, indent=2)
+            with open(banned_ips_file, 'w') as f:
+                json.dump(banned_ips, f, indent=2)
 
-        return jsonify({'success': True, 'message': f'{ip_address} has been unbanned'})
-    except Exception as e:
-        return api_error(str(e), 500)
+            return jsonify({'success': True, 'message': f'{ip_address} has been unbanned'}), 200
+        except Exception as e:
+            return api_error(str(e), 500)
+
+    return _run_player_action(
+        server_id, {'action': 'unban_ip', 'ip': ip_address}, do_unban,
+        f'unbanned the IP address {ip_address}')
 
 @app.route('/api/servers/<server_id>/players/message', methods=['POST'])
 @server_access_required
@@ -12882,6 +14004,11 @@ def create_scheduled_message(server_id):
         return api_error('Cron expression is required for scheduled messages', 400)
     if trigger != 'cron' and trigger not in MessageScheduler.EVENT_TRIGGERS:
         return api_error(f'Unknown event trigger: {trigger}', 400)
+    if trigger == 'cron':
+        try:
+            cron_trigger(data['cronExpr'])
+        except ValueError as e:
+            return api_error(str(e), 400)
     msg = message_scheduler.create_message(server_id, data)
     return api_success({'message': msg}, 201)
 
@@ -12889,7 +14016,18 @@ def create_scheduled_message(server_id):
 @server_access_required
 def update_scheduled_message(server_id, msg_id):
     """Update an existing scheduled/event message."""
-    data = request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return api_error('Expected a JSON object', 400)
+    if 'message' in data and not str(data['message'] or '').strip():
+        return api_error('Message text is required', 400)
+    if 'trigger' in data and data['trigger'] not in ('cron', *MessageScheduler.EVENT_TRIGGERS):
+        return api_error(f'Unknown event trigger: {data["trigger"]}', 400)
+    if data.get('trigger', 'cron') == 'cron' and 'cronExpr' in data:
+        try:
+            cron_trigger(data['cronExpr'])
+        except ValueError as e:
+            return api_error(str(e), 400)
     msg = message_scheduler.update_message(server_id, msg_id, data)
     if msg is None:
         return api_error('Message not found', 404)
@@ -13109,34 +14247,42 @@ def update_operator(server_id, uuid):
         if permission not in BEDROCK_PERMISSIONS:
             return api_error(f'Permission must be one of: {", ".join(BEDROCK_PERMISSIONS)}', 400)
         label = _bedrock_permission_label(server_path, xuid)
-        return _bedrock_apply_permission(server_id, server_path, xuid, permission, label)
+        return _run_player_action(
+            server_id, {'action': 'update_op', 'xuid': xuid, 'permission': permission},
+            lambda: _bedrock_apply_permission(server_id, server_path, xuid, permission, label),
+            f'set "{label}" to {permission}')
 
-    ops_file = server_path / 'ops.json'
+    def do_update():
+        ops_file = server_path / 'ops.json'
 
-    try:
-        if not ops_file.exists():
-            return api_error('Ops file not found', 404)
+        try:
+            if not ops_file.exists():
+                return api_error('Ops file not found', 404)
 
-        with open(ops_file, 'r') as f:
-            ops = json.load(f)
+            with open(ops_file, 'r') as f:
+                ops = json.load(f)
 
-        found = False
-        for op in ops:
-            if op.get('uuid') == uuid:
-                op['level'] = int(level)
-                op['bypassesPlayerLimit'] = bool(bypass_limit)
-                found = True
-                break
+            found = False
+            for op in ops:
+                if op.get('uuid') == uuid:
+                    op['level'] = int(level)
+                    op['bypassesPlayerLimit'] = bool(bypass_limit)
+                    found = True
+                    break
 
-        if not found:
-            return api_error('Operator not found', 404)
+            if not found:
+                return api_error('Operator not found', 404)
 
-        with open(ops_file, 'w') as f:
-            json.dump(ops, f, indent=2)
+            with open(ops_file, 'w') as f:
+                json.dump(ops, f, indent=2)
 
-        return jsonify({'success': True, 'message': 'Operator updated'})
-    except Exception as e:
-        return api_error(str(e), 500)
+            return jsonify({'success': True, 'message': 'Operator updated'}), 200
+        except Exception as e:
+            return api_error(str(e), 500)
+
+    return _run_player_action(
+        server_id, {'action': 'update_op', 'uuid': uuid, 'level': level}, do_update,
+        'changed an operator')
 
 @app.route('/api/servers/<server_id>/players/ops/<uuid>', methods=['DELETE'])
 @server_access_required
@@ -13858,55 +15004,69 @@ def get_whitelist_status(server_id):
 @app.route('/api/servers/<server_id>/players/whitelist-toggle', methods=['PATCH'])
 @server_access_required
 def toggle_whitelist_setting(server_id):
-    """Toggle the whitelist (Java) / allow-list (Bedrock) property in server.properties"""
+    """
+    Turn the whitelist (Java) / allow-list (Bedrock) in server.properties on or off.
+
+    JSON body: optional 'enabled', the wanted state. Without it the current
+    state is flipped, which for a request that waits for approval may no longer
+    be what the user saw.
+    """
+    wanted = (request.get_json(silent=True) or {}).get('enabled')
+    if wanted is not None and not isinstance(wanted, bool):
+        return api_error('enabled must be true or false', 400)
     key, command, legacy = _whitelist_property(server_id)
     server_path = server_manager.get_server_path(server_id)
     properties_path = server_path / 'server.properties'
     if not properties_path.exists():
         return api_error('server.properties not found', 404)
-    try:
-        with open(properties_path, 'r', encoding='utf-8') as f:
-            lines = f.readlines()
 
-        current = False
-        for line in lines:
-            stripped = line.strip()
-            if stripped.startswith(f'{key}='):
-                current = stripped.split('=', 1)[1].strip().lower() == 'true'
-                break
-            if legacy and stripped.startswith(f'{legacy}='):
-                current = stripped.split('=', 1)[1].strip().lower() == 'true'
+    def do_toggle():
+        try:
+            with open(properties_path, 'r', encoding='utf-8') as f:
+                lines = f.readlines()
 
-        new_enabled = not current
-        new_line = f'{key}={"true" if new_enabled else "false"}\n'
-        updated = []
-        written = False
-        for line in lines:
-            stripped = line.strip()
-            # A legacy Bedrock 'white-list' line is rewritten under the current key so
-            # the two can never disagree, and an absent key is appended rather than
-            # silently dropped.
-            if stripped.startswith(f'{key}=') or (legacy and stripped.startswith(f'{legacy}=')):
-                if not written:
-                    updated.append(new_line)
-                    written = True
-                continue
-            updated.append(line)
-        if not written:
-            if updated and not updated[-1].endswith('\n'):
-                updated[-1] += '\n'
-            updated.append(new_line)
+            current = False
+            for line in lines:
+                stripped = line.strip()
+                if stripped.startswith(f'{key}='):
+                    current = stripped.split('=', 1)[1].strip().lower() == 'true'
+                    break
+                if legacy and stripped.startswith(f'{legacy}='):
+                    current = stripped.split('=', 1)[1].strip().lower() == 'true'
 
-        with open(properties_path, 'w', encoding='utf-8') as f:
-            f.writelines(updated)
-        # server.properties isn't re-read by a running server, so also toggle
-        # enforcement live. (The file edit above keeps it persistent across restarts.)
-        inst = _running_instance(server_id)
-        if inst:
-            inst.send_command(f'{command} on' if new_enabled else f'{command} off')
-        return api_success({'enabled': new_enabled, 'property': key})
-    except Exception as e:
-        return api_error(str(e), 500)
+            new_enabled = not current if wanted is None else wanted
+            new_line = f'{key}={"true" if new_enabled else "false"}\n'
+            updated = []
+            written = False
+            for line in lines:
+                stripped = line.strip()
+                # A legacy Bedrock 'white-list' line is rewritten under the current key so
+                # the two can never disagree, and an absent key is appended rather than
+                # silently dropped.
+                if stripped.startswith(f'{key}=') or (legacy and stripped.startswith(f'{legacy}=')):
+                    if not written:
+                        updated.append(new_line)
+                        written = True
+                    continue
+                updated.append(line)
+            if not written:
+                if updated and not updated[-1].endswith('\n'):
+                    updated[-1] += '\n'
+                updated.append(new_line)
+
+            with open(properties_path, 'w', encoding='utf-8') as f:
+                f.writelines(updated)
+            # server.properties isn't re-read by a running server, so also toggle
+            # enforcement live. (The file edit above keeps it persistent across restarts.)
+            inst = _running_instance(server_id)
+            if inst:
+                inst.send_command(f'{command} on' if new_enabled else f'{command} off')
+            return api_success({'enabled': new_enabled, 'property': key})
+        except Exception as e:
+            return api_error(str(e), 500)
+
+    return _run_player_action(
+        server_id, {'action': 'toggle_whitelist', **({} if wanted is None else {'enabled': wanted})}, do_toggle, 'switched the whitelist on or off')
 
 @app.route('/api/servers/<server_id>/players/playerdata', methods=['GET'])
 @server_access_required
@@ -13992,7 +15152,7 @@ def get_playerdata(server_id):
 @app.route('/api/servers/<server_id>/files/create', methods=['POST'])
 @server_access_required
 def create_server_file(server_id):
-    """Create file or directory"""
+    """Create file or directory. Subject to the policies in _file_policies()."""
     data = request.get_json()
     file_path = data.get('path', '')
     file_type = data.get('type', 'file')
@@ -14002,6 +15162,12 @@ def create_server_file(server_id):
         return api_error('Access denied', 403)
 
     full_path = server_path / file_path
+    kind = 'folder' if file_type == 'directory' else 'file'
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': f'create {kind}', 'path': file_path},
+                        f'created the {kind} "{file_path}" on')
+    if held:
+        return held
 
     try:
         if file_type == 'directory':
@@ -14016,7 +15182,7 @@ def create_server_file(server_id):
 @app.route('/api/servers/<server_id>/files/delete', methods=['DELETE'])
 @server_access_required
 def delete_server_file(server_id):
-    """Delete file or directory"""
+    """Delete file or directory. Subject to the policies in _file_policies()."""
     data = request.get_json()
     file_path = data.get('path', '')
     server_path = server_manager.get_server_path(server_id)
@@ -14026,11 +15192,18 @@ def delete_server_file(server_id):
 
     full_path = server_path / file_path
 
-    if not full_path.exists():
+    if not full_path.exists() and not full_path.is_symlink():
         return api_error('File not found', 404)
+    # is_safe_path() accepts the directory itself, which an empty path means.
+    if full_path.resolve() == server_path.resolve():
+        return api_error('The server directory itself cannot be deleted here', 400)
+    held = _policy_gate(server_id, _file_policies(server_path, file_path),
+                        {'action': 'delete', 'path': file_path}, f'deleted "{file_path}" from')
+    if held:
+        return held
 
     try:
-        if full_path.is_dir():
+        if full_path.is_dir() and not full_path.is_symlink():
             shutil.rmtree(full_path)
         else:
             full_path.unlink()
@@ -14050,7 +15223,7 @@ def download_server_file(server_id):
 
     full_path = server_path / requested_path
 
-    if not full_path.exists():
+    if not full_path.is_file():
         return api_error('File not found', 404)
 
     return send_file(full_path, as_attachment=True)
@@ -14103,9 +15276,8 @@ def upload_server_file(server_id):
         200 {'success': True}; 403 if 'path' escapes the server directory;
         400 if no file was sent; 500 on a write error. Routed through
         check_action_policy(), so a non-admin under a require_approval
-        fileUpload policy gets the 202 {'pending': True, ...} shape — and
-        note the upload is NOT stored for later: an approved file upload
-        has to be re-submitted (see _execute_approved_action).
+        policy (see _file_policies) gets the 202 {'pending': True, ...} shape
+        and the upload is kept until an admin approves or rejects it.
 
     Side effects:
         Creates the destination directory if needed and writes the file,
@@ -14125,6 +15297,8 @@ def upload_server_file(server_id):
         return api_error('Access denied', 403)
 
     filename = secure_filename(file.filename)
+    if not filename:
+        return api_error('Invalid filename', 400)
     cfg = server_manager.get_server_config(server_id) or {}
     server_name = cfg.get('name', server_id)
 
@@ -14139,8 +15313,9 @@ def upload_server_file(server_id):
             return api_error(str(e), 500)
 
     result, status = check_action_policy(
-        'fileUpload', user,
-        {'serverId': server_id, 'filename': filename, 'path': target_path, 'serverName': server_name},
+        _file_policies(server_path, Path(target_path) / filename), user,
+        {'serverId': server_id, 'action': 'upload file', 'filename': filename,
+         'path': target_path or '/', 'serverName': server_name},
         target_id=server_id, execute_fn=do_upload,
         description=f'{user.get("username","Unknown")} uploaded "{filename}" to "{server_name}".')
     return jsonify(result) if isinstance(result, dict) else result, status
@@ -14304,8 +15479,8 @@ def upload_mod(server_id):
         unknown type, or a non-.jar name; 500 on a write error. Routed
         through check_action_policy(), so a non-admin under a
         require_approval modManagement policy gets the 202
-        {'pending': True, ...} shape — and the upload is NOT stored for
-        later: an approved mod upload has to be re-submitted.
+        {'pending': True, ...} shape and the upload is kept until an admin
+        approves or rejects it.
 
     Side effects:
         Creates mods/ or plugins/ if needed and writes the JAR there,
@@ -14329,6 +15504,10 @@ def upload_mod(server_id):
 
     server_path = server_manager.get_server_path(server_id)
     filename = secure_filename(file.filename)
+    if not filename.endswith('.jar'):  # ".jar" and "模组.jar" both reduce to "jar"
+        return api_error('Invalid filename', 400)
+    if not _upload_is_zip(file):
+        return api_error('Uploaded file is not a valid ZIP/JAR archive', 400)
     cfg = server_manager.get_server_config(server_id) or {}
     server_name = cfg.get('name', server_id)
 
@@ -14337,10 +15516,11 @@ def upload_mod(server_id):
         target_dir.mkdir(parents=True, exist_ok=True)
         dest_path = target_dir / filename
         try:
-            file.save(str(dest_path))
-            rejected = reject_if_not_zip(dest_path)
-            if rejected:
-                return rejected
+            with replacing_file(dest_path) as tmp_path:
+                file.save(str(tmp_path))
+                rejected = reject_if_not_zip(tmp_path)
+                if rejected:
+                    return rejected
             return jsonify({'success': True, 'filename': filename}), 200
         except Exception as e:
             return api_error(str(e), 500)
@@ -14628,6 +15808,16 @@ def _modrinth_request(method, path, params=None, json_body=None, timeout=15):
     return resp
 
 
+def _modrinth_get_or_none(path, params=None):
+    """_modrinth_get() for something a mod only refers to: None if Modrinth no
+    longer has it, so one withdrawn library does not fail the whole check."""
+    resp = _modrinth_request('GET', path, params=params)
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return resp.json()
+
+
 def _modrinth_get(path, params=None, timeout=15):
     """GET a Modrinth API path and return its JSON (raises on HTTP errors)."""
     resp = _modrinth_request('GET', path, params=params, timeout=timeout)
@@ -14836,7 +16026,7 @@ def modrinth_search(server_id):
                                  if c not in loader_names],
                 'loaders':      [c for c in h.get('categories', []) if c in loader_names],
                 'versions':     h.get('versions', []),
-                'gameVersions': h.get('display_categories', h.get('versions', [])),
+                'gameVersions': h.get('versions', []),
                 'latestVersion': h.get('latest_version'),
                 'projectType':  h.get('project_type'),
                 'author':       h.get('author'),
@@ -14936,25 +16126,23 @@ def _modrinth_download(server_id, url, safe_filename, mod_type, sha512_expected=
         resp.raise_for_status()
 
         sha512_actual = hashlib.sha512()
-        with open(str(dest_path), 'wb') as f:
-            for chunk in resp.iter_content(65536):
-                f.write(chunk)
-                sha512_actual.update(chunk)
+        with replacing_file(dest_path) as tmp_path:
+            with open(tmp_path, 'wb') as f:
+                for chunk in resp.iter_content(65536):
+                    f.write(chunk)
+                    sha512_actual.update(chunk)
 
-        # Verify integrity if hash provided
-        if sha512_expected and sha512_actual.hexdigest() != sha512_expected:
-            dest_path.unlink(missing_ok=True)
-            return {'success': False, 'error': 'SHA-512 integrity check failed — file deleted'}, 409
+            # Verify integrity if hash provided
+            if sha512_expected and sha512_actual.hexdigest() != sha512_expected:
+                tmp_path.unlink()
+                return {'success': False, 'error': 'SHA-512 integrity check failed — nothing installed'}, 409
 
         return {'success': True, 'filename': safe_filename}, 200
     except requests.exceptions.Timeout:
-        dest_path.unlink(missing_ok=True)
         return {'success': False, 'error': 'Download timed out'}, 504
     except requests.exceptions.RequestException as e:
-        dest_path.unlink(missing_ok=True)
         return {'success': False, 'error': f'Download failed: {str(e)}'}, 502
     except Exception as e:
-        dest_path.unlink(missing_ok=True)
         return {'success': False, 'error': str(e)}, 500
 
 
@@ -14967,8 +16155,7 @@ def modrinth_install(server_id):
     Subject to the modManagement policy like every other way of adding a mod:
     this route used to skip check_action_policy(), so under require_approval a
     user could not upload a mod but could install any mod from Modrinth
-    (issue #101). Unlike an upload, the request is fully described by its
-    payload, so an approved install is replayed by _execute_approved_action().
+    (issue #101).
     """
     if not _modrinth_enabled():
         return _modrinth_disabled_error()
@@ -15173,7 +16360,11 @@ def _resolve_modrinth_dependencies(roots, installed, loader, mc_version,
                 return
             lookups += 1
             if dep.get('version_id'):
-                candidate = _modrinth_get(f"/version/{dep['version_id']}")
+                candidate = _modrinth_get_or_none(f"/version/{dep['version_id']}")
+                if candidate is None:
+                    if dep_pid:
+                        unresolved[dep_pid] = True
+                    continue
                 dep_pid = candidate.get('project_id')
                 if dep_pid in present or dep_pid in planned:
                     continue
@@ -15185,7 +16376,7 @@ def _resolve_modrinth_dependencies(roots, installed, loader, mc_version,
                     params['loaders'] = json.dumps([loader])
                 if mc_version:
                     params['game_versions'] = json.dumps([mc_version])
-                candidates = [c for c in _modrinth_get(f'/project/{dep_pid}/version', params=params)
+                candidates = [c for c in _modrinth_get_or_none(f'/project/{dep_pid}/version', params=params) or []
                               if _modrinth_jar_file(c)]
                 # Newest first; prefer a release over a beta/alpha
                 candidate = next((c for c in candidates if c.get('version_type') == 'release'),
@@ -15479,26 +16670,39 @@ def save_properties(server_id):
     if not properties_path.exists():
         return api_error('server.properties not found', 404)
 
-    data = request.json
-    if not data or 'properties' not in data:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get('properties'), dict):
         return api_error('Missing properties', 400)
-    
-    new_properties = data['properties']
+
+    new_properties = {_one_line(key).strip(): _one_line(value)
+                      for key, value in data['properties'].items()}
+    if any(not key or '=' in key or key.startswith('#') for key in new_properties):
+        return api_error('Invalid property name', 400)
+
+    # The form sends every property. Only what the user changed is held for
+    # approval, so that approving it later leaves everything else alone.
+    current = _properties_dict(server_path)
+    changes = {k: v for k, v in new_properties.items() if current.get(k) != v}
+    if changes:
+        held = _policy_gate(
+            server_id, 'serverEdit',
+            {'action': 'edit server.properties',
+             'changes': _preview('\n'.join(
+                 f'{k}=(hidden)' if 'password' in k else f'{k}={v}' for k, v in changes.items()))},
+            'edited the properties of', replay_json={'properties': changes})
+        if held:
+            return held
 
     # Check for duplicate port and write the file under a single lock so two
     # concurrent requests can't both pass the "port is free" check and then each
     # commit the same port to a different server (issue #11).
     with server_manager.port_lock:
-        if 'server-port' in new_properties:
-            new_port = new_properties['server-port']
-            existing_ports = server_manager.get_all_server_ports(exclude_server_id=server_id)
-
-            # Check if this port is already in use by another server
-            for other_server_id, port in existing_ports.items():
-                if port == new_port:
-                    other_server_config = server_manager.get_server_config(other_server_id)
-                    other_server_name = other_server_config.get('name', 'Unknown Server') if other_server_config else 'Unknown Server'
-                    return api_error(f'Port {new_port} is already in use by server: {other_server_name}', 400)
+        ports = {k: new_properties[k] for k in server_manager.BOUND_PORT_KEYS if k in new_properties}
+        if not all(_parse_port(port) for port in ports.values()):
+            return api_error('Ports must be numbers between 1 and 65535', 400)
+        conflict = _find_port_conflict(ports.values(), exclude_server_id=server_id)
+        if conflict:
+            return api_error(f'Port {conflict[0]} is already in use by server: {conflict[1]}', 400)
 
         try:
             # Read existing file to preserve comments and order
@@ -15563,7 +16767,7 @@ def get_resourcepack_info(server_id):
 
         # Get base URL from settings
         base_url = settings_manager.get_branding().get('baseUrl', '')
-        pack_url = f"{base_url}/resourcepacks/{server_id}.zip" if base_url else ''
+        pack_url = f"{base_url.rstrip('/')}/resourcepacks/{server_id}.zip" if base_url else ''
 
         return api_success({
             'exists': True,
@@ -15629,14 +16833,26 @@ def upload_resourcepack(server_id):
     if file_size > MAX_SIZE:
         return api_error(f'File size exceeds {MAX_RESOURCEPACK_SIZE_MB}MB limit (size: {file_size / (1024*1024):.2f}MB)', 400)
     
+    base_url = settings_manager.get_branding().get('baseUrl', '')
+    if not base_url:
+        return api_error('Base URL is not configured. Please set it in Settings > Branding.', 400)
+    if not _upload_is_zip(file):
+        return api_error('Uploaded file is not a valid ZIP/JAR archive', 400)
+
+    held = _policy_gate(server_id, 'fileUpload',
+                        {'action': 'upload resource pack', 'filename': file.filename},
+                        'uploaded a resource pack to')
+    if held:
+        return held
+
     try:
         # Save the file
         resourcepack_path = RESOURCEPACKS_DIR / f"{server_id}.zip"
-        file.save(str(resourcepack_path))
-
-        rejected = reject_if_not_zip(resourcepack_path)
-        if rejected:
-            return rejected
+        with replacing_file(resourcepack_path) as tmp_path:
+            file.save(str(tmp_path))
+            rejected = reject_if_not_zip(tmp_path)
+            if rejected:
+                return rejected
 
         # Calculate SHA1 hash
         sha1_hash = hashlib.sha1()
@@ -15646,12 +16862,7 @@ def upload_resourcepack(server_id):
         
         sha1_hex = sha1_hash.hexdigest()
         
-        # Get base URL from settings
-        base_url = settings_manager.get_branding().get('baseUrl', '')
-        if not base_url:
-            return api_error('Base URL is not configured. Please set it in Settings > Branding.', 400)
-        
-        pack_url = f"{base_url}/resourcepacks/{server_id}.zip"
+        pack_url = f"{base_url.rstrip('/')}/resourcepacks/{server_id}.zip"
         
         # Update server.properties if it exists
         properties_path = server_manager.get_server_path(server_id) / 'server.properties'
@@ -15710,6 +16921,10 @@ def delete_resourcepack(server_id):
 
     if not resourcepack_path.exists():
         return api_error('No resource pack found', 404)
+    held = _policy_gate(server_id, 'fileUpload', {'action': 'delete resource pack'},
+                        'deleted the resource pack of')
+    if held:
+        return held
 
     try:
         resourcepack_path.unlink()
@@ -15734,6 +16949,33 @@ def delete_resourcepack(server_id):
 
 
 # ==================== Backup API ====================
+
+def _find_backup(server_id, name):
+    """Path of one of this server's backups, or None.
+
+    Checked for containment, not spelling: the list shows every .zip in the
+    folder, and comparing against secure_filename() left the ones copied in by
+    hand ("My backup (1).zip") impossible to restore, download or delete.
+    """
+    if not isinstance(name, str) or not name or '/' in name or '\\' in name or '\x00' in name:
+        return None
+    path = BACKUPS_DIR / server_id / name
+    if path.suffix.lower() != '.zip' or path.is_symlink() or not path.is_file():
+        return None
+    return path
+
+
+def _backup_or_error(server_id, name):
+    """(path, None) for an existing backup, else (None, error response)."""
+    path = _find_backup(server_id, name)
+    return (path, None) if path else (None, api_error('Backup not found', 404))
+
+
+def _delete_backup_file(path):
+    """Remove an archive and its checksum file."""
+    path.unlink()
+    path.with_suffix('.sha256').unlink(missing_ok=True)
+
 
 @app.route('/api/servers/<server_id>/backups', methods=['GET'])
 @server_access_required
@@ -15782,10 +17024,13 @@ def create_backup(server_id):
         return api_error('Server path not found', 400)
 
     data = request.get_json(silent=True) or {}
-    compression_level = max(0, min(9, int(data.get('compressionLevel', 6))))
+    try:
+        compression_level = _int_in_range(data.get('compressionLevel', 6), 0, 9, 'Compression level')
+    except ValueError as e:
+        return api_error(str(e), 400)
     backup_type = str(data.get('backupType', 'manual'))
 
-    custom_name = data.get('customName', '').strip()
+    custom_name = str(data.get('customName') or '').strip()
     if custom_name:
         custom_name = secure_filename(custom_name)
         if not custom_name:
@@ -15819,25 +17064,9 @@ def create_backup(server_id):
 @server_access_required
 def download_backup(server_id):
     """Download a backup"""
-    backup_name = request.args.get('name', '')
-
-    # Security: sanitize filename and prevent path traversal
-    backup_name = secure_filename(backup_name)
-    if not backup_name or '..' in backup_name or '/' in backup_name:
-        return api_error('Invalid backup name', 400)
-
-    backup_path = BACKUPS_DIR / server_id / backup_name
-
-    # Additional security check: ensure path is within backups directory
-    try:
-        backup_path = backup_path.resolve()
-        if not str(backup_path).startswith(str(BACKUPS_DIR.resolve())):
-            return api_error('Invalid backup path', 400)
-    except Exception:
-        return api_error('Invalid backup path', 400)
-
-    if not backup_path.exists():
-        return api_error('Backup not found', 404)
+    backup_path, error = _backup_or_error(server_id, request.args.get('name', ''))
+    if error:
+        return error
 
     return send_file(backup_path, as_attachment=True)
 
@@ -15846,31 +17075,18 @@ def download_backup(server_id):
 def delete_backup(server_id):
     """Delete a backup"""
     user_id, user = get_current_user()
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     backup_name = data.get('name', '')
-
-    backup_name = secure_filename(backup_name)
-    if not backup_name or '..' in backup_name or '/' in backup_name:
-        return api_error('Invalid backup name', 400)
-
-    backup_path = BACKUPS_DIR / server_id / backup_name
-
-    try:
-        backup_path = backup_path.resolve()
-        if not str(backup_path).startswith(str(BACKUPS_DIR.resolve())):
-            return api_error('Invalid backup path', 400)
-    except Exception:
-        return api_error('Invalid backup path', 400)
-
-    if not backup_path.exists():
-        return api_error('Backup not found', 404)
+    backup_path, error = _backup_or_error(server_id, backup_name)
+    if error:
+        return error
 
     cfg = server_manager.get_server_config(server_id) or {}
     server_name = cfg.get('name', server_id)
 
     def do_delete():
         try:
-            backup_path.unlink()
+            _delete_backup_file(backup_path)
             return jsonify({'success': True}), 200
         except Exception as e:
             return api_error(str(e), 500)
@@ -15890,36 +17106,29 @@ def rename_backup(server_id):
 
     Args:
         server_id: Target server (path param).
-        JSON body: 'oldName' and 'newName'. Both are passed through
-            secure_filename(); '.zip' is appended to newName if absent.
+        JSON body: 'oldName' and 'newName'. newName is passed through
+            secure_filename() and given '.zip' if absent.
 
     Returns:
-        200 {'success': True, 'newName': ...}; 400 for an empty name or a
-        path that resolves outside the server's backup directory; 404 if the
-        source archive is missing; 409 if the target name is taken; 500 on a
+        200 {'success': True, 'newName': ...}; 400 for an empty new name; 404
+        if there is no such backup; 409 if the target name is taken; 500 on a
         filesystem error.
 
     Side effects:
         Renames the archive in place and, when one exists, its companion
         .sha256 file — so verification keeps working after the rename.
-        Nothing in the DB refers to backups by name, so no row is touched.
+        Rollback points made from the archive are pointed at the new name.
     """
-    data = request.get_json()
-    old_name = secure_filename(data.get('oldName', ''))
-    new_name = secure_filename(data.get('newName', ''))
-    if not old_name or not new_name:
+    data = request.get_json(silent=True) or {}
+    old_path, error = _backup_or_error(server_id, data.get('oldName', ''))
+    if error:
+        return error
+    new_name = secure_filename(str(data.get('newName') or ''))
+    if not new_name:
         return api_error('Invalid backup name', 400)
     if not new_name.lower().endswith('.zip'):
         new_name += '.zip'
-
-    backup_dir = (BACKUPS_DIR / server_id).resolve()
-    old_path = (BACKUPS_DIR / server_id / old_name).resolve()
-    new_path = (BACKUPS_DIR / server_id / new_name).resolve()
-
-    if not str(old_path).startswith(str(backup_dir)) or not str(new_path).startswith(str(backup_dir)):
-        return api_error('Invalid backup path', 400)
-    if not old_path.exists():
-        return api_error('Backup not found', 404)
+    new_path = old_path.with_name(new_name)
     if new_path.exists():
         return api_error('A backup with that name already exists', 409)
 
@@ -15928,6 +17137,11 @@ def rename_backup(server_id):
         checksum_old = old_path.with_suffix('.sha256')
         if checksum_old.exists():
             checksum_old.rename(new_path.with_suffix('.sha256'))
+        # A rollback point finds its archive by name.
+        conn = get_db()
+        conn.execute('UPDATE rollback_points SET backup_name=? WHERE server_id=? AND backup_name=?',
+                     (new_name, server_id, old_path.name))
+        conn.commit()
         return jsonify({'success': True, 'newName': new_name})
     except Exception as e:
         return api_error(str(e), 500)
@@ -15939,27 +17153,18 @@ def restore_backup(server_id):
     extracts the backup, then restarts the server if it was running.
     Returns 202 immediately; result is pushed via socket events:
       restore_completed / restore_failed
+    Subject to the backupRestore policy.
     """
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     backup_name = data.get('name', '')
+    _path, error = _backup_or_error(server_id, backup_name)
+    if error:
+        return error
 
-    # Security: sanitize filename and prevent path traversal
-    backup_name = secure_filename(backup_name)
-    if not backup_name or '..' in backup_name or '/' in backup_name:
-        return api_error('Invalid backup name', 400)
-
-    backup_path = BACKUPS_DIR / server_id / backup_name
-
-    # Additional security check: ensure path is within backups directory
-    try:
-        backup_path = backup_path.resolve()
-        if not str(backup_path).startswith(str(BACKUPS_DIR.resolve())):
-            return api_error('Invalid backup path', 400)
-    except Exception:
-        return api_error('Invalid backup path', 400)
-
-    if not backup_path.exists():
-        return api_error('Backup not found', 404)
+    held = _policy_gate(server_id, 'backupRestore', {'action': 'restore', 'backupName': backup_name},
+                        f'restored the backup "{backup_name}" on')
+    if held:
+        return held
 
     cfg = server_manager.get_server_config(server_id) or {}
     server_name = cfg.get('name', server_id)
@@ -15986,6 +17191,13 @@ def import_backup(server_id):
     filename = secure_filename(f.filename)
     if not filename.lower().endswith('.zip'):
         return api_error('Only .zip files are supported', 400)
+    if not _upload_is_zip(f):
+        return api_error('Uploaded file is not a valid ZIP archive', 400)
+
+    held = _policy_gate(server_id, 'fileUpload', {'action': 'import backup', 'filename': filename},
+                        f'imported the backup "{filename}" to')
+    if held:
+        return held
 
     backup_dir = BACKUPS_DIR / server_id
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -16037,18 +17249,29 @@ def set_backup_schedule(server_id):
     if not server_config:
         return api_error('Server not found', 404)
 
-    schedule = backup_scheduler.set_schedule(server_id, {
-        'enabled': data.get('enabled', True),
-        'type': data.get('type', 'daily'),
-        'hour': data.get('hour', 3),
-        'minute': data.get('minute', 0),
-        'dayOfWeek': data.get('dayOfWeek', 0),
-        'cron': data.get('cron', ''),
-        'stopServer': data.get('stopServer', True),
-        'restartAfter': data.get('restartAfter', True),
-        'compressionLevel': data.get('compressionLevel', 6),
-    })
-    
+    held = _policy_gate(server_id, 'backupCreate',
+                        {'action': 'schedule backups',
+                         **{k: data[k] for k in ('enabled', 'type', 'hour', 'minute', 'dayOfWeek', 'cron')
+                            if k in data}},
+                        'set the backup schedule of')
+    if held:
+        return held
+
+    try:
+        schedule = backup_scheduler.set_schedule(server_id, {
+            'enabled': data.get('enabled', True),
+            'type': data.get('type', 'daily'),
+            'hour': data.get('hour', 3),
+            'minute': data.get('minute', 0),
+            'dayOfWeek': data.get('dayOfWeek', 0),
+            'cron': data.get('cron', ''),
+            'stopServer': data.get('stopServer', True),
+            'restartAfter': data.get('restartAfter', True),
+            'compressionLevel': data.get('compressionLevel', 6),
+        })
+    except ValueError as e:
+        return api_error(str(e), 400)
+
     return jsonify({'success': True, 'schedule': schedule})
 
 @app.route('/api/servers/<server_id>/backups/schedule', methods=['DELETE'])
@@ -16066,8 +17289,20 @@ def delete_expired_backups_for_server(server_id):
     max_backups = settings_manager.get_app_settings().get('globalMaxBackups', 0)
     if max_backups <= 0:
         return api_error('No backup retention limit is configured. Set "Hold X Backups" in Game Server Settings first.', 400)
-    deleted = backup_scheduler._cleanup_old_backups(server_id, max_backups)
-    return jsonify({'success': True, 'deleted': deleted})
+    _, user = get_current_user()
+    cfg = server_manager.get_server_config(server_id) or {}
+    server_name = cfg.get('name', server_id)
+
+    def do_delete():
+        deleted = backup_scheduler._cleanup_old_backups(server_id, max_backups)
+        return jsonify({'success': True, 'deleted': deleted}), 200
+
+    result, status = check_action_policy(
+        'backupDelete', user,
+        {'serverId': server_id, 'expired': True, 'serverName': server_name},
+        target_id=server_id, execute_fn=do_delete,
+        description=f'{user.get("username","Unknown")} deleted the expired backups of "{server_name}".')
+    return jsonify(result) if isinstance(result, dict) else result, status
 
 @app.route('/api/backups/delete-expired', methods=['POST'])
 @permission_required('panel.settings.manage')
@@ -16093,23 +17328,11 @@ def get_backup_history(server_id):
 @server_access_required
 def verify_backup(server_id):
     """Verify a backup file's integrity and compute its checksum"""
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     backup_name = data.get('name', '')
-
-    backup_name = secure_filename(backup_name)
-    if not backup_name or '..' in backup_name or '/' in backup_name:
-        return api_error('Invalid backup name', 400)
-
-    backup_path = BACKUPS_DIR / server_id / backup_name
-    try:
-        backup_path = backup_path.resolve()
-        if not str(backup_path).startswith(str(BACKUPS_DIR.resolve())):
-            return api_error('Invalid backup path', 400)
-    except Exception:
-        return api_error('Invalid backup path', 400)
-
-    if not backup_path.exists():
-        return api_error('Backup not found', 404)
+    backup_path, error = _backup_or_error(server_id, backup_name)
+    if error:
+        return error
 
     ok, checksum, error = verify_backup_file(backup_path)
 
@@ -16123,6 +17346,7 @@ def verify_backup(server_id):
 # ==================== Rollback Points (issue #40) ====================
 
 @app.route('/api/servers/<server_id>/rollback-points', methods=['GET'])
+@limiter.limit(POLLED_READ_LIMIT)
 @server_access_required
 def get_rollback_points(server_id):
     """List this server's rollback points, newest first.
@@ -16201,9 +17425,7 @@ def restore_rollback_point(server_id, point_id):
     Queued as a 'rollback' job: the same destructive restore as
     /backups/restore (the server directory is emptied and replaced with the
     archive's contents), plus a re-sync of the version metadata afterwards.
-    Guarded by @server_access_required alone, matching /backups/restore —
-    there is no restore policy in settings_manager to consult, and adding one
-    here only would gate the rollback path while leaving plain restore open.
+    Subject to the backupRestore policy, like /backups/restore.
     """
     user_id, _user = get_current_user()
 
@@ -16217,6 +17439,11 @@ def restore_rollback_point(server_id, point_id):
         return api_error(
             f"The backup for this rollback point is no longer on disk "
             f"({point['backupName']}). It may have been pruned by backup retention.", 410)
+    held = _policy_gate(server_id, 'backupRestore',
+                        {'action': 'roll back', 'point': point['label'], 'backupName': point['backupName']},
+                        f'rolled back to "{point["label"]}" on')
+    if held:
+        return held
 
     config = server_manager.get_server_config(server_id)
     server_name = config.get('name', server_id) if config else server_id
@@ -16258,6 +17485,7 @@ def delete_rollback_point(server_id, point_id):
 # ==================== Per-server Resource Usage (issue #40) ====================
 
 @app.route('/api/servers/<server_id>/resources', methods=['GET'])
+@limiter.limit(POLLED_READ_LIMIT)
 @server_access_required
 def get_server_resources(server_id):
     """Report a server's configured caps and, when it is running, its live usage.
@@ -16600,6 +17828,57 @@ def prepare_template(template_id):
 
 # ==================== Task Scheduler API ====================
 
+TASK_ACTIONS = ('START', 'STOP', 'REBOOT', 'COMMAND')
+
+
+def _validate_task(data, existing=None):
+    """
+    Check a task create/update body and return only the fields it carries.
+
+    Args:
+        data: The request's JSON body.
+        existing: The stored task for a partial update, else None.
+
+    Returns:
+        A dict for TaskScheduler.create_task()/update_task(). Raises
+        ValueError with a message for the user when a field is not usable.
+    """
+    if not isinstance(data, dict):
+        raise ValueError('Expected a JSON object')
+    fields = ('name', 'action', 'interval', 'command', 'runs', 'enabled',
+              'deleteAfterExecution', 'deleteAfterRunsCount')
+    task = {k: data[k] for k in fields if data.get(k) is not None}
+    merged = {**(existing or {}), **task}
+
+    if not str(merged.get('name') or '').strip():
+        raise ValueError('Task name is required')
+    if merged.get('action') not in TASK_ACTIONS:
+        raise ValueError('Task action must be one of: ' + ', '.join(TASK_ACTIONS))
+    if merged['action'] == 'COMMAND':
+        command = merged.get('command')
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError('Command is required for COMMAND action')
+        if '\n' in command or '\r' in command:
+            raise ValueError('A console command must be a single line')
+    if 'interval' in task or existing is None:
+        cron_trigger(task.setdefault('interval', '0 3 * * *'))
+    if 'runs' in task:
+        task['runs'] = _int_in_range(task['runs'], 0, 1_000_000, 'Run limit')
+    return task
+
+
+def _task_gate(server_id, task):
+    """Policy check for a scheduled task. One that starts, stops or restarts
+    the server falls under serverLifecycle, like the buttons that do so; a
+    console command is as free as the console itself."""
+    if task['action'] == 'COMMAND':
+        return None
+    return _policy_gate(server_id, 'serverLifecycle',
+                        {'action': f'schedule {task["action"]}', 'taskName': task['name'],
+                         'interval': task.get('interval', '')},
+                        f'scheduled a {task["action"]} task on')
+
+
 @app.route('/api/servers/<server_id>/tasks', methods=['GET'])
 @server_access_required
 def get_server_tasks(server_id):
@@ -16618,26 +17897,14 @@ def create_server_task(server_id):
     if not server_config:
         return api_error('Server not found', 404)
 
-    # Validate required fields
-    if not data.get('name'):
-        return api_error('Task name is required', 400)
-
-    if not data.get('action'):
-        return api_error('Task action is required', 400)
-
-    if data.get('action') == 'COMMAND' and not data.get('command'):
-        return api_error('Command is required for COMMAND action', 400)
-
-    task = task_scheduler.create_task(server_id, {
-        'name': data.get('name'),
-        'action': data.get('action', 'START'),
-        'interval': data.get('interval', '0 3 * * *'),
-        'command': data.get('command', ''),
-        'runs': data.get('runs', 0),
-        'enabled': data.get('enabled', True),
-        'deleteAfterExecution': data.get('deleteAfterExecution', False),
-        'deleteAfterRunsCount': data.get('deleteAfterRunsCount', False)
-    })
+    try:
+        fields = _validate_task(data)
+        held = _task_gate(server_id, fields)
+        if held:
+            return held
+        task = task_scheduler.create_task(server_id, fields)
+    except ValueError as e:
+        return api_error(str(e), 400)
 
     return api_success({'task': task})
 
@@ -16655,17 +17922,18 @@ def get_server_task(server_id, task_id):
 def update_server_task(server_id, task_id):
     """Update an existing task"""
     data = request.get_json()
+    existing = task_scheduler.get_task(server_id, task_id)
+    if not existing:
+        return api_error('Task not found', 404)
 
-    task = task_scheduler.update_task(server_id, task_id, {
-        'name': data.get('name'),
-        'action': data.get('action'),
-        'interval': data.get('interval'),
-        'command': data.get('command', ''),
-        'runs': data.get('runs'),
-        'enabled': data.get('enabled'),
-        'deleteAfterExecution': data.get('deleteAfterExecution'),
-        'deleteAfterRunsCount': data.get('deleteAfterRunsCount')
-    })
+    try:
+        fields = _validate_task(data, existing)
+        held = _task_gate(server_id, {**existing, **fields})
+        if held:
+            return held
+        task = task_scheduler.update_task(server_id, task_id, fields)
+    except ValueError as e:
+        return api_error(str(e), 400)
 
     if task:
         return api_success({'task': task})
@@ -16719,7 +17987,7 @@ def update_branding():
             return rejected
 
         # Create favicons directory if it doesn't exist
-        favicons_dir = os.path.join('public', 'favicons')
+        favicons_dir = str(BASE_DIR / 'public' / 'favicons')
         os.makedirs(favicons_dir, exist_ok=True)
         
         # Generate a unique filename to prevent overwriting
@@ -16914,6 +18182,13 @@ def _cookie_secure_mode(raw):
         return 'auto'
     return 'true' if raw in ('1', 'true', 'yes', 'on') else 'false'
 
+def _int_or(value, default):
+    """value as an int, or default if it is blank or not a number."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
 @app.route('/api/settings/network', methods=['GET'])
 @permission_required('panel.settings.view')
 def get_network_settings():
@@ -16923,8 +18198,8 @@ def get_network_settings():
         'corsOrigins':             env.get('CORS_ORIGINS', ''),
         'sessionCookieSecure':     _cookie_secure_mode(env.get('SESSION_COOKIE_SECURE', 'false')),
         'sessionCookieDomain':     env.get('SESSION_COOKIE_DOMAIN', ''),
-        'permanentSessionLifetime': int(env.get('PERMANENT_SESSION_LIFETIME', 604800)),
-        'port':                    int(env.get('PORT', 3000)),
+        'permanentSessionLifetime': _int_or(env.get('PERMANENT_SESSION_LIFETIME'), 604800),
+        'port':                    _int_or(env.get('PORT'), 3000),
     })
 
 @app.route('/api/settings/network', methods=['PUT'])
@@ -17066,7 +18341,8 @@ def backup_all_servers():
         tmp_path = Path(tmp.name)
         tmp.close()
         try:
-            with zipfile.ZipFile(tmp_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            with zipfile.ZipFile(tmp_path, 'w', compression=zipfile.ZIP_DEFLATED,
+                                 strict_timestamps=False) as zf:
                 if SERVERS_DIR.exists():
                     for server_dir in sorted(SERVERS_DIR.iterdir()):
                         if not server_dir.is_dir():
@@ -17092,25 +18368,6 @@ def backup_all_servers():
 
     except Exception as e:
         return api_error(str(e), 500)
-
-
-def _stop_server_and_wait(server_id, timeout=60):
-    """Stop a running server and block until its process has actually exited.
-
-    stop_server() only sends `stop` and returns. Callers about to delete or
-    replace the server's directory need the process gone first — otherwise the
-    server keeps saving into files that are being removed underneath it. Kills
-    the process if it has not exited within `timeout` seconds.
-    """
-    inst = server_manager.servers.get(server_id)
-    if not inst or not inst.is_running():
-        return
-    server_manager.stop_server(server_id)
-    deadline = time.time() + timeout
-    while inst.is_running() and time.time() < deadline:
-        time.sleep(0.5)
-    if inst.is_running():
-        server_manager.kill_server(server_id)
 
 
 @app.route('/api/tools/servers/restore-all', methods=['POST'])
@@ -17168,47 +18425,79 @@ def restore_all_servers():
             if not server_ids_in_archive:
                 return api_error('No server directories found in archive (expected servers/<id>/...)', 400)
 
+            # Everything that can be checked is checked before the first server
+            # is touched: past this point the old files are gone.
+            bad_member = zf.testzip()
+            if bad_member:
+                return api_error(f'The archive is damaged at {bad_member}. Nothing was changed.', 400)
+            needed = sum(info.file_size for info in zf.infolist())
+            SERVERS_DIR.mkdir(parents=True, exist_ok=True)
+            free = shutil.disk_usage(SERVERS_DIR).free
+            if needed > free:
+                return api_error(
+                    f'Not enough disk space: the archive needs {needed / 1024**3:.1f} GB, '
+                    f'{free / 1024**3:.1f} GB is free. Nothing was changed.', 400)
+
+            affected = set(server_ids_in_archive)
             if mode == 'replace':
-                # Stop all running servers — and wait for them to exit — then
-                # wipe SERVERS_DIR (issue #112)
-                for sid in list(server_manager.servers.keys()):
-                    _stop_server_and_wait(sid)
-                if SERVERS_DIR.exists():
-                    shutil.rmtree(SERVERS_DIR)
-                SERVERS_DIR.mkdir(parents=True, exist_ok=True)
-                # Their directories are gone, so servers that are not coming
-                # back from the archive must lose their rows too; left behind
-                # they would be listed with nothing on disk behind them.
-                for sid in server_manager.get_all_server_ids():
-                    if sid not in server_ids_in_archive:
-                        server_manager.delete_server(sid)
-            else:
-                # Merge: stop only the servers that will be overwritten
-                for sid in server_ids_in_archive:
-                    _stop_server_and_wait(sid)
-                    target = SERVERS_DIR / sid
-                    if target.exists():
-                        shutil.rmtree(target)
+                affected.update(server_manager.get_all_server_ids())
+            with ExitStack() as held:
+                # Take every server before stopping any, so that one busy
+                # server refuses the restore instead of interrupting it.
+                for sid in sorted(affected):
+                    lock = job_manager.server_lock(sid)
+                    if not lock.acquire(blocking=False):
+                        raise ServerBusy(f'Another task is working on server {sid}. '
+                                         'Try again when it has finished.')
+                    held.callback(lock.release)
+                    held.enter_context(server_manager.maintenance(sid, 'a restore of all servers'))
+                for sid in sorted(affected):
+                    server_manager.stop_and_wait(sid)
 
-            # Extract (only members under a validated server id)
-            for name in zf.namelist():
-                parts = Path(name).parts
-                if (len(parts) >= 2 and parts[0] == 'servers'
-                        and parts[1] in server_ids_in_archive):
-                    # Security: prevent path traversal. A real containment
-                    # check — the string-prefix test this replaced also passed
-                    # siblings such as "<SERVERS_DIR>-old".
-                    relative = Path(*parts[1:])
-                    if not is_safe_path(SERVERS_DIR, relative):
-                        skipped.append(name)
-                        continue
-                    dest = SERVERS_DIR / relative
+                if mode == 'replace':
+                    # Emptied rather than removed: it can be a mount point.
+                    for entry in SERVERS_DIR.iterdir():
+                        if entry.is_dir() and not entry.is_symlink():
+                            shutil.rmtree(entry)
+                        else:
+                            entry.unlink()
+                    # Their directories are gone, so servers that are not coming
+                    # back from the archive must lose their rows too; left behind
+                    # they would be listed with nothing on disk behind them.
+                    for sid in server_manager.get_all_server_ids():
+                        if sid not in server_ids_in_archive:
+                            server_manager.delete_server(sid)
+                else:
+                    for sid in server_ids_in_archive:
+                        target = SERVERS_DIR / sid
+                        if target.exists():
+                            shutil.rmtree(target)
 
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    if not name.endswith('/'):
-                        with zf.open(name) as src, open(dest, 'wb') as dst:
-                            shutil.copyfileobj(src, dst)
-                        restored.append(name)
+                # Extract (only members under a validated server id)
+                for info in zf.infolist():
+                    name = info.filename
+                    parts = Path(name).parts
+                    if (len(parts) >= 2 and parts[0] == 'servers'
+                            and parts[1] in server_ids_in_archive):
+                        # Security: prevent path traversal. A real containment
+                        # check — the string-prefix test this replaced also passed
+                        # siblings such as "<SERVERS_DIR>-old".
+                        relative = Path(*parts[1:])
+                        if not is_safe_path(SERVERS_DIR, relative):
+                            skipped.append(name)
+                            continue
+                        dest = SERVERS_DIR / relative
+
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        if info.is_dir():
+                            dest.mkdir(exist_ok=True)
+                        else:
+                            with zf.open(info) as src, open(dest, 'wb') as dst:
+                                shutil.copyfileobj(src, dst)
+                            # Bedrock's launcher and binary need their execute bit.
+                            if (info.external_attr >> 16) & 0o100:
+                                dest.chmod(dest.stat().st_mode | 0o111)
+                            restored.append(name)
 
         # The archive carries directories only. Without a servers row a
         # restored server is on disk but absent from the server list.
@@ -17225,6 +18514,8 @@ def restore_all_servers():
             'filesSkipped': len(skipped)
         })
 
+    except ServerBusy:
+        raise
     except zipfile.BadZipFile:
         return api_error('Corrupt or invalid ZIP archive', 400)
     except Exception as e:
@@ -17288,115 +18579,327 @@ def api_get_current_version():
         return api_error(str(e), 500)
 
 
-# ==================== Host / OS Update API ====================
+# ==================== Host / OS / App Update API ====================
 # The panel runs unprivileged (www-data). Host-layer actions are delegated to the
 # root-owned helper /usr/local/sbin/mserver-hostctl, which is the ONLY command the
-# scoped sudoers rule (installed by install.sh) permits www-data to run as root.
-# Read-only status needs no privilege; applying updates / restarting requires the
-# operator to supply the root password per request (piped to `sudo -S`, never stored).
+# scoped sudoers rule permits www-data to run as root. Every mutating action needs
+# the operator's root password per request (piped to `sudo -S`, never stored); the
+# read-only package check is allowed without one.
+#
+# Long-running actions (OS updates, MServer self-update, rollback, reboot) are not
+# run under this process: `mserver-hostctl start` launches them as their own
+# transient systemd unit, so a service restart mid-run (an apt hook, or the app
+# update restarting mserver itself) cannot kill dpkg half-way. The helper writes
+# the job's output to HOSTCTL_LOG_DIR/<id>.log (group-readable by www-data) and
+# its exit code to <id>.rc; the UI polls /api/system/host-job/<id>.
 
 HOSTCTL_PATH = '/usr/local/sbin/mserver-hostctl'
+HOSTCTL_LOG_DIR = Path('/var/log/mserver-hostctl')
+HOSTCTL_JOB_ID_RE = re.compile(r'^[0-9]{14}-[0-9]{1,5}$')
+RELEASE_TAG_RE = re.compile(r'^v\d+\.\d+\.\d+$')
+# Must match RELEASE_REPO in mserver-hostctl, which is what actually downloads.
+UPDATE_RELEASE_REPO = 'TwiStarSystems/MServer'
+# Routes that take the root password: a stolen admin session must not be able to
+# brute-force it at the default per-route budget.
+HOSTCTL_AUTH_LIMIT = '10 per 15 minutes'
+HOST_JOB_LOG_CHUNK = 512 * 1024
+
+HOST_JOB_ACTIONS = {
+    'os-check': 'OS update check',
+    'os-update-security': 'Security update',
+    'os-update-full': 'Full OS update',
+    'app-update': 'MServer update',
+    'app-rollback': 'MServer rollback',
+    'reboot': 'Host reboot',
+}
+# The only action the sudoers rule allows without a password.
+HOST_JOB_PASSWORDLESS = {'os-check'}
+
+_release_cache = {'at': 0.0, 'data': None}
+_release_cache_lock = threading.Lock()
+RELEASE_CACHE_SECONDS = 600
 
 
 def _hostctl_auth_failed(output):
-    """Heuristic: did sudo reject the supplied password (vs. the command failing)?"""
+    """Did sudo reject the supplied password (vs. the command failing)? Matches
+    sudo's own wording only — not a bare 'sorry', which apt output can contain."""
     o = (output or '').lower()
-    return ('try again' in o or 'incorrect password' in o
-            or 'password is required' in o or 'authentication failure' in o
-            or 'sorry' in o)
+    return ('sorry, try again' in o or 'incorrect password' in o
+            or 'a password is required' in o or 'authentication failure' in o)
 
 
-def _run_hostctl_sudo(subcmd, password, timeout):
-    """Run `sudo -S -k mserver-hostctl <subcmd>`, feeding the root password on
-    stdin. `-k` forces re-auth every call (no cached credentials). Returns
+def _run_hostctl_sudo(args, password, timeout):
+    """Run `mserver-hostctl <args>` as root via sudo. With a password: `sudo -S -k`
+    (fed on stdin; -k forces re-auth every call, no cached credentials). Without:
+    `sudo -n`, which succeeds only for the sudoers NOPASSWD entries. Returns
     (returncode, combined_output). The password is never logged or returned."""
-    proc = subprocess.run(
-        ['sudo', '-S', '-k', '-p', '', HOSTCTL_PATH, subcmd],
-        input=(password + '\n'),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    if password:
+        argv = ['sudo', '-S', '-k', '-p', '', HOSTCTL_PATH, *args]
+        stdin = password + '\n'
+    else:
+        argv = ['sudo', '-n', HOSTCTL_PATH, *args]
+        stdin = ''
+    proc = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
     return proc.returncode, ((proc.stdout or '') + (proc.stderr or ''))
 
 
-@app.route('/api/system/os-status', methods=['GET'])
-@admin_required
-def api_system_os_status():
-    """Read-only host/update status (pending package count, reboot flag, kernel,
-    Java, app version). Runs the helper unprivileged — no password required."""
-    try:
-        result = subprocess.run(
-            [HOSTCTL_PATH, 'status', '--kv'],
-            capture_output=True, text=True, timeout=30
-        )
-    except FileNotFoundError:
-        return api_error('host-control helper not installed', 503, detail=HOSTCTL_PATH)
-    except subprocess.TimeoutExpired:
-        return api_error('host status timed out', 504)
-    except Exception as e:
-        return api_error(str(e), 500)
-
+def _hostctl_status():
+    """Parse `mserver-hostctl status --kv` (unprivileged) into a dict."""
+    result = subprocess.run([HOSTCTL_PATH, 'status', '--kv'],
+                            capture_output=True, text=True, timeout=60)
     if result.returncode != 0:
-        return api_error('host status failed', 500, detail=(result.stderr or '').strip())
-
+        raise RuntimeError((result.stderr or '').strip() or 'host status failed')
     data = {}
     for line in result.stdout.splitlines():
         if '=' in line:
             k, v = line.split('=', 1)
             data[k.strip()] = v.strip()
+    return data
+
+
+def _version_tuple(v):
+    """'v4.1.0' / '4.1.0' → (4, 1, 0); None when it isn't X.Y.Z."""
+    m = re.match(r'^v?(\d+)\.(\d+)\.(\d+)$', (v or '').strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _read_host_job_meta(job_id):
+    meta = {}
     try:
-        pending = int(data.get('pending', '0'))
-    except ValueError:
-        pending = 0
+        for line in (HOSTCTL_LOG_DIR / f'{job_id}.meta').read_text().splitlines():
+            if '=' in line:
+                k, v = line.split('=', 1)
+                meta[k] = v
+    except FileNotFoundError:
+        return None
+    return meta
+
+
+def _latest_host_job_id():
+    try:
+        ids = [p.stem for p in HOSTCTL_LOG_DIR.glob('*.meta') if HOSTCTL_JOB_ID_RE.match(p.stem)]
+    except OSError:
+        return None
+    # Ids start with a YYYYmmddHHMMSS timestamp, so they sort chronologically.
+    return max(ids) if ids else None
+
+
+def _host_job_unit_active(job_id):
+    try:
+        r = subprocess.run(['systemctl', 'is-active', f'mserver-hostjob-{job_id}.service'],
+                           capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() in ('active', 'activating')
+    except Exception:
+        return False
+
+
+@app.route('/api/system/os-status', methods=['GET'])
+@admin_required
+def api_system_os_status():
+    """Read-only host/update status (pending package counts, reboot flag, kernel,
+    Java, app version, running/last host job, available rollback). Runs the
+    helper unprivileged — no password required."""
+    try:
+        data = _hostctl_status()
+    except FileNotFoundError:
+        return api_error('host-control helper not installed', 503, detail=HOSTCTL_PATH)
+    except subprocess.TimeoutExpired:
+        return api_error('host status timed out', 504)
+    except Exception as e:
+        return api_error('host status failed', 500, detail=str(e))
+
+    def _int(key):
+        try:
+            return int(data.get(key, '0'))
+        except ValueError:
+            return 0
+
     return api_success({
         'version': data.get('version', 'unknown'),
-        'pending': pending,
+        'pending': _int('pending'),
+        'securityPending': _int('security_pending'),
         'rebootRequired': data.get('reboot_required') == '1',
         'kernel': data.get('kernel', ''),
         'java': data.get('java', ''),
+        'activeJob': data.get('active_job') or None,
+        'lastJob': _latest_host_job_id(),
+        'rollbackVersion': data.get('rollback_version') or None,
     })
 
 
-@app.route('/api/system/os-update', methods=['POST'])
+@app.route('/api/system/host-job', methods=['POST'])
 @admin_required
-def api_system_os_update():
-    """Run the host OS update. Body: {mode: 'check'|'apply', password}.
-    'check' is a dry run (apt refresh + report); 'apply' upgrades packages + Java."""
+@limiter.limit(HOSTCTL_AUTH_LIMIT)
+def api_system_host_job_start():
+    """Start a detached host job. Body: {action, password, tag?}. `action` is one
+    of HOST_JOB_ACTIONS; `tag` (vX.Y.Z) is required for app-update. Returns 202
+    {started, jobId}; poll GET /api/system/host-job/<jobId> for output."""
     data = request.get_json(silent=True) or {}
-    mode = data.get('mode', 'check')
-    password = data.get('password', '')
-    if mode not in ('check', 'apply'):
-        return api_error("mode must be 'check' or 'apply'", 400)
-    if not password:
+    action = data.get('action', '')
+    password = data.get('password', '') or ''
+    tag = (data.get('tag') or '').strip()
+    if action not in HOST_JOB_ACTIONS:
+        return api_error('Unknown action', 400)
+    if action == 'app-update':
+        if not RELEASE_TAG_RE.match(tag):
+            return api_error('A release tag like v4.2.0 is required', 400)
+    else:
+        tag = ''
+    if not password and action not in HOST_JOB_PASSWORDLESS:
         return api_error('Root password is required', 400)
 
-    subcmd = 'os-check' if mode == 'check' else 'os-update'
-    timeout = 180 if mode == 'check' else 1800  # apt upgrade can take a while
+    user_id, user = get_current_user()
+    username = (user or {}).get('username', user_id)
+    label = HOST_JOB_ACTIONS[action] + (f' {tag}' if tag else '')
+    args = ['start', action] + ([tag] if tag else [])
     try:
-        rc, output = _run_hostctl_sudo(subcmd, password, timeout)
+        rc, output = _run_hostctl_sudo(args, password, 60)
     except subprocess.TimeoutExpired:
-        return api_error('operation timed out', 504, ok=False)
+        return api_error('starting the job timed out', 504)
     except FileNotFoundError:
-        return api_error('sudo or host-control helper not found', 503, ok=False)
+        return api_error('sudo or host-control helper not found', 503)
     except Exception as e:
-        return api_error(str(e), 500, ok=False)
+        return api_error(str(e), 500)
     finally:
         # Best-effort: drop our reference to the password (Python strings are
         # immutable, so this cannot truly wipe it from memory).
         password = None
+        data = None
 
-    # 'ok' reflects the hostctl command's own outcome (mirrored into 'success' for
-    # the standard envelope) — always HTTP 200, since the call itself succeeded.
-    resp = {'ok': rc == 0, 'success': rc == 0, 'output': output, 'returncode': rc}
-    if rc != 0 and _hostctl_auth_failed(output):
-        resp['error'] = ('Authentication failed — check the root password. '
-                         '(Requires the root account to have a password set.)')
-    return jsonify(resp)
+    m = re.search(r'^job=(\S+)$', output, re.M)
+    job_id = m.group(1) if m and HOSTCTL_JOB_ID_RE.match(m.group(1)) else None
+
+    if rc != 0:
+        if not password and _hostctl_auth_failed(output):
+            # Passwordless check refused: the sudoers rule predates it.
+            return api_error('Enter the root password — this host\'s sudoers rule does not yet '
+                             'allow password-less checks (run `sudo mserver-hostctl setup`).', 403)
+        if _hostctl_auth_failed(output):
+            print(f"[HostCtl] {label}: root password rejected (requested by {username})")
+            notification_manager.notify_admins(
+                'host_job', 'Host action refused',
+                f'{username} tried to run "{label}" with a wrong root password.')
+            return api_error('Authentication failed — check the root password. '
+                             '(Requires the root account to have a password set.)', 403)
+        if rc == 2 and job_id:
+            return api_error('Another host job is already running', 409, jobId=job_id)
+        return api_error('Could not start the job', 500, output=output.strip())
+    if not job_id:
+        return api_error('Helper did not return a job id', 500, output=output.strip())
+
+    print(f"[HostCtl] {label} started as job {job_id} by {username}")
+    notification_manager.notify_admins(
+        'host_job', f'{label} started', f'Started by {username} (job {job_id}).')
+    return api_success(status=202, started=True, jobId=job_id, action=action)
+
+
+@app.route('/api/system/host-job/<job_id>', methods=['GET'])
+@admin_required
+@limiter.limit(POLLED_READ_LIMIT)
+def api_system_host_job_status(job_id):
+    """Job state + output. ?offset=<bytes> returns only output after that point;
+    the response's `offset` is the value to pass next time. state is 'running',
+    'succeeded', 'failed', or 'interrupted' (no exit code and no live unit —
+    e.g. the host rebooted mid-job)."""
+    if not HOSTCTL_JOB_ID_RE.match(job_id):
+        return api_error('Invalid job id', 400)
+    try:
+        offset = max(0, int(request.args.get('offset', 0)))
+    except ValueError:
+        offset = 0
+    try:
+        meta = _read_host_job_meta(job_id)
+        if meta is None:
+            return api_error('Job not found', 404)
+        rc_path = HOSTCTL_LOG_DIR / f'{job_id}.rc'
+        returncode = None
+        if rc_path.exists():
+            try:
+                returncode = int(rc_path.read_text().strip() or '1')
+            except ValueError:
+                returncode = 1
+        with open(HOSTCTL_LOG_DIR / f'{job_id}.log', 'rb') as f:
+            f.seek(offset)
+            chunk = f.read(HOST_JOB_LOG_CHUNK)
+    except PermissionError:
+        return api_error(f'The panel user cannot read {HOSTCTL_LOG_DIR} — re-run '
+                         f'`sudo mserver-hostctl setup`', 503)
+    except FileNotFoundError:
+        return api_error('Job log not found', 404)
+
+    if returncode is None:
+        state = 'running' if _host_job_unit_active(job_id) else 'interrupted'
+    else:
+        state = 'succeeded' if returncode == 0 else 'failed'
+    # While the job is still writing, hand back only whole lines, so a multi-byte
+    # character is never split across two polls.
+    if state == 'running' and chunk and not chunk.endswith(b'\n'):
+        cut = chunk.rfind(b'\n')
+        chunk = chunk[:cut + 1] if cut >= 0 else b''
+
+    return api_success(
+        jobId=job_id,
+        action=meta.get('action', ''),
+        arg=meta.get('arg', ''),
+        started=int(meta['started']) if meta.get('started', '').isdigit() else None,
+        state=state,
+        returncode=returncode,
+        log=chunk.decode('utf-8', errors='replace'),
+        offset=offset + len(chunk),
+    )
+
+
+@app.route('/api/system/app-update/check', methods=['GET'])
+@admin_required
+def api_system_app_update_check():
+    """Compare the installed version with the latest GitHub release. Cached for
+    RELEASE_CACHE_SECONDS (?refresh=1 bypasses) to stay well inside GitHub's
+    unauthenticated 60 requests/hour."""
+    current, _ = get_current_version()
+    force = request.args.get('refresh') == '1'
+    with _release_cache_lock:
+        cached = _release_cache['data']
+        fresh = cached is not None and time.time() - _release_cache['at'] < RELEASE_CACHE_SECONDS
+    if force or not fresh:
+        try:
+            r = requests.get(
+                f'https://api.github.com/repos/{UPDATE_RELEASE_REPO}/releases/latest',
+                headers={'Accept': 'application/vnd.github+json',
+                         'User-Agent': 'MServer-update-check'},
+                timeout=10)
+        except requests.RequestException as e:
+            return api_error(f'Could not reach GitHub: {e}', 502)
+        if r.status_code != 200:
+            return api_error(f'GitHub returned HTTP {r.status_code}', 502)
+        rel = r.json()
+        tag = rel.get('tag_name') or ''
+        asset_names = {a.get('name') for a in rel.get('assets') or []}
+        cached = {
+            'latest': tag,
+            'name': rel.get('name') or tag,
+            'url': rel.get('html_url') or '',
+            'publishedAt': rel.get('published_at') or '',
+            'notes': (rel.get('body') or '')[:20000],
+            # Releases from before the archive was published can't be installed
+            # from the panel — only via install.sh.
+            'installable': bool(RELEASE_TAG_RE.match(tag))
+                and f'mserver-{tag}.tar.gz' in asset_names and 'SHA256SUMS' in asset_names,
+        }
+        with _release_cache_lock:
+            _release_cache['data'] = cached
+            _release_cache['at'] = time.time()
+
+    cur_t, new_t = _version_tuple(current), _version_tuple(cached['latest'])
+    return api_success(
+        current=current,
+        updateAvailable=bool(cur_t and new_t and new_t > cur_t),
+        **cached,
+    )
 
 
 @app.route('/api/system/service-restart', methods=['POST'])
 @admin_required
+@limiter.limit(HOSTCTL_AUTH_LIMIT)
 def api_system_service_restart():
     """Restart the mserver service. Body: {password}. The restart is detached, so
     this response returns before the service is bounced; the UI then polls to
@@ -17405,8 +18908,10 @@ def api_system_service_restart():
     password = data.get('password', '')
     if not password:
         return api_error('Root password is required', 400)
+    user_id, user = get_current_user()
+    username = (user or {}).get('username', user_id)
     try:
-        rc, output = _run_hostctl_sudo('restart', password, 30)
+        rc, output = _run_hostctl_sudo(['restart'], password, 30)
     except subprocess.TimeoutExpired:
         return api_error('operation timed out', 504, ok=False)
     except FileNotFoundError:
@@ -17415,10 +18920,17 @@ def api_system_service_restart():
         return api_error(str(e), 500, ok=False)
     finally:
         password = None
+        data = None
 
-    resp = {'ok': rc == 0, 'success': rc == 0, 'output': output, 'returncode': rc}
     if rc != 0 and _hostctl_auth_failed(output):
-        resp['error'] = 'Authentication failed — check the root password.'
+        print(f"[HostCtl] service restart: root password rejected (requested by {username})")
+        notification_manager.notify_admins(
+            'host_job', 'Host action refused',
+            f'{username} tried to restart the panel service with a wrong root password.')
+        return api_error('Authentication failed — check the root password.', 403, ok=False)
+    if rc == 0:
+        print(f"[HostCtl] service restart requested by {username}")
+    resp = {'ok': rc == 0, 'success': rc == 0, 'output': output, 'returncode': rc}
     return jsonify(resp)
 
 
@@ -17589,6 +19101,9 @@ class JarBucketManager:
         longer exists.
         """
         self.cache = self._load_cache()
+        # Held to change self.cache or write it out: requests, refreshes and
+        # jar_download jobs do so from different threads. Never held during a fetch.
+        self._cache_lock = threading.RLock()
         # Download/refresh progress, keyed by a unique progress id. Written from
         # multiple background threads and read by the progress routes, so ALL
         # access goes through the locked helpers below — never touch this dict
@@ -17656,8 +19171,9 @@ class JarBucketManager:
     def _save_cache(self):
         """Save version data to cache file"""
         try:
-            with open(JAR_CACHE_FILE, 'w') as f:
-                json.dump(self.cache, f, indent=2)
+            with self._cache_lock:
+                with replacing_file(JAR_CACHE_FILE) as tmp:
+                    Path(tmp).write_text(json.dumps(self.cache, indent=2), encoding='utf-8')
         except Exception as e:
             print(f"[JarBucket] Error saving cache: {e}")
 
@@ -17778,8 +19294,9 @@ class JarBucketManager:
 
         # Drop cached version lists and resolved download URLs — they were fetched
         # from the old links and may be stale or wrong for the new ones.
-        self.cache = {'lastUpdated': None, 'versions': {}, 'downloadUrls': {}}
-        self._save_cache()
+        with self._cache_lock:
+            self.cache = {'lastUpdated': None, 'versions': {}, 'downloadUrls': {}}
+            self._save_cache()
         return {'success': True, 'errors': []}
 
     def test_links(self, server_type):
@@ -18130,16 +19647,33 @@ class JarBucketManager:
                     # Limit to MC 1.12+
                     try:
                         mc_parts = [int(x) for x in mc_ver.split('.')]
-                        if mc_parts[1] < 12:
+                        if mc_parts[0] == 1 and mc_parts[1] < 12:
                             continue
                     except (ValueError, IndexError):
                         continue
-                    # Last write wins — Maven lists ascending, so latest forge build per MC survives
-                    forge_map[mc_ver] = forge_ver
+                    # Compared, not taken in order: Forge's listing is newest
+                    # first for some Minecraft versions and last for others.
+                    if self._build_key(forge_ver) > self._build_key(forge_map.get(mc_ver, '')):
+                        forge_map[mc_ver] = forge_ver
                 return forge_map
         except Exception as e:
             print(f'[JarBucket] Error fetching Forge versions from Maven: {e}')
         return {}
+
+    @staticmethod
+    def _build_key(version):
+        """Sort key for a loader build number such as '14.23.5.2860'."""
+        return tuple(int(n) for n in re.findall(r'\d+', version))
+
+    def _loader_map(self, server_type):
+        """{Minecraft version: newest loader build} for 'forge' or 'neoforge',
+        from the cache while that is fresh."""
+        entry = self.cache.get('versions', {}).get(server_type, {})
+        cached = entry.get(f'{server_type}_map')
+        if cached and self._is_cache_valid(server_type):
+            return cached
+        fetch = self._fetch_forge_versions if server_type == 'forge' else self._fetch_neoforge_versions
+        return fetch() or cached or {}
 
     def _fetch_neoforge_versions(self):
         """Dynamically fetch NeoForge versions from Maven metadata (mc_version -> neoforge_version map)"""
@@ -18159,13 +19693,21 @@ class JarBucketManager:
                     # Skip non-stable (rc, beta, pre, alpha)
                     if any(x in ver_lower for x in ['rc', 'beta', 'pre', 'alpha']):
                         continue
-                    # NeoForge format: "21.5.96" -> MC "1.21.5"; "21.0.167" -> MC "1.21"
+                    # NeoForge drops the "1." of old Minecraft versions and pads
+                    # with zeros: "21.5.96" -> MC 1.21.5, "21.0.167" -> 1.21,
+                    # "26.1.2.130" -> 26.1.2, "26.2.0.57" -> 26.2.
                     parts = ver_str.split('.')
-                    if len(parts) < 2:
+                    if len(parts) < 3 or not all(p.isdigit() for p in parts):
                         continue
-                    mc_ver = f'1.{parts[0]}' if parts[1] == '0' else f'1.{parts[0]}.{parts[1]}'
-                    # Last write wins — latest NeoForge build per MC version survives
-                    neo_map[mc_ver] = ver_str
+                    if int(parts[0]) >= 26:
+                        if len(parts) < 4:
+                            continue
+                        mc_parts = parts[:3]
+                    else:
+                        mc_parts = ['1', *parts[:2]]
+                    mc_ver = '.'.join(mc_parts[:2] if mc_parts[2] == '0' else mc_parts)
+                    if self._build_key(ver_str) > self._build_key(neo_map.get(mc_ver, '')):
+                        neo_map[mc_ver] = ver_str
                 return neo_map
         except Exception as e:
             print(f'[JarBucket] Error fetching NeoForge versions from Maven: {e}')
@@ -18219,13 +19761,12 @@ class JarBucketManager:
     def _store_cached_url(self, server_type, version, url_info):
         """Persist a resolved download URL into the cache file"""
         cache_key = f'{server_type}::{version}'
-        if 'downloadUrls' not in self.cache:
-            self.cache['downloadUrls'] = {}
-        self.cache['downloadUrls'][cache_key] = {
-            **url_info,
-            'cachedAt': datetime.now().isoformat()
-        }
-        self._save_cache()
+        with self._cache_lock:
+            self.cache.setdefault('downloadUrls', {})[cache_key] = {
+                **url_info,
+                'cachedAt': datetime.now().isoformat()
+            }
+            self._save_cache()
 
     def get_versions(self, server_type, force_refresh=False):
         """
@@ -18258,7 +19799,8 @@ class JarBucketManager:
                 return cached
         
         versions = []
-        
+        loader_map = {}   # forge/neoforge: cached with the list, see below
+
         # Fetch based on server type
         if server_type == 'paper':
             versions = self._fetch_paper_versions('paper')
@@ -18281,9 +19823,7 @@ class JarBucketManager:
             if forge_map:
                 versions = sorted(forge_map.keys(), key=_mc_key, reverse=True)
                 # Persist the resolved map so get_download_info can use it without re-fetching
-                if 'versions' not in self.cache:
-                    self.cache['versions'] = {}
-                self.cache['versions'].setdefault('forge', {})['forge_map'] = forge_map
+                loader_map = {'forge_map': forge_map}
         elif server_type == 'neoforge':
             neo_map = self._fetch_neoforge_versions()
             def _mc_key(v):
@@ -18293,9 +19833,7 @@ class JarBucketManager:
                     return (0,)
             if neo_map:
                 versions = sorted(neo_map.keys(), key=_mc_key, reverse=True)
-                if 'versions' not in self.cache:
-                    self.cache['versions'] = {}
-                self.cache['versions'].setdefault('neoforge', {})['neoforge_map'] = neo_map
+                loader_map = {'neoforge_map': neo_map}
         elif server_type == 'spigot':
             versions = self._fetch_spigot_versions()
         elif server_type == 'bedrock':
@@ -18303,14 +19841,12 @@ class JarBucketManager:
         
         # Update cache
         if versions:
-            if 'versions' not in self.cache:
-                self.cache['versions'] = {}
-            self.cache['versions'][server_type] = {
-                'lastUpdated': datetime.now().isoformat(),
-                'data': versions
-            }
-            self.cache['lastUpdated'] = datetime.now().isoformat()
-            self._save_cache()
+            now = datetime.now().isoformat()
+            with self._cache_lock:
+                self.cache.setdefault('versions', {})[server_type] = {
+                    **loader_map, 'lastUpdated': now, 'data': versions}
+                self.cache['lastUpdated'] = now
+                self._save_cache()
         
         return versions
     
@@ -18379,16 +19915,13 @@ class JarBucketManager:
             download_url, file_hash = self._fetch_fabric_download_url(version)
             filename = f"fabric-{version}.jar"
         elif server_type == 'forge':
-            # Prefer the dynamically fetched map stored during get_versions(); re-fetch on cache miss
-            forge_map = self.cache.get('versions', {}).get('forge', {}).get('forge_map') or self._fetch_forge_versions()
-            forge_ver = forge_map.get(version) if forge_map else None
+            forge_ver = self._loader_map('forge').get(version)
             if forge_ver:
                 download_url = self.get_link('forge', 'installerTemplate').format(
                     mc_version=version, forge_version=forge_ver)
                 filename = f"forge-{version}-{forge_ver}-installer.jar"
         elif server_type == 'neoforge':
-            neo_map = self.cache.get('versions', {}).get('neoforge', {}).get('neoforge_map') or self._fetch_neoforge_versions()
-            neo_ver = neo_map.get(version) if neo_map else None
+            neo_ver = self._loader_map('neoforge').get(version)
             if neo_ver:
                 download_url = self.get_link('neoforge', 'installerTemplate').format(
                     neoforge_version=neo_ver)
@@ -18420,10 +19953,22 @@ class JarBucketManager:
         - cancel: threading.Event; when set, aborts and raises JobCancelled
           (used by the queued-download job so the user can cancel it).
         """
-        download_info = self.get_download_info(server_type, version)
+        def failed(message):
+            if progress_id:
+                self.update_progress(progress_id, status='error', error=message)
+            return {'success': False, 'error': message}
+
+        # Both end up in a path and a file name.
+        if (server_type not in self.SERVER_TYPES
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]*', str(version or ''))):
+            return failed('Unknown server type or version')
+        try:
+            download_info = self.get_download_info(server_type, version)
+        except Exception as e:
+            return failed(f'Could not look up this version: {e}')
 
         if not download_info:
-            return {'success': False, 'error': 'Could not find download URL for this version'}
+            return failed('Could not find download URL for this version')
 
         if download_info.get('requiresBuild'):
             return {'success': False, 'error': download_info.get('message'), 'requiresBuild': True}
@@ -18435,6 +19980,9 @@ class JarBucketManager:
         type_dir = SERVER_EXECUTABLES_DIR / server_type
         type_dir.mkdir(parents=True, exist_ok=True)
         filepath = type_dir / filename
+        # Hidden name until complete and verified, so that no server is given a
+        # half-written JAR and a failed refresh keeps the one there was.
+        temp_path = type_dir / f'.{uuid.uuid4().hex}.part'
 
         try:
             # Download with progress tracking. Send a browser User-Agent: the
@@ -18462,7 +20010,7 @@ class JarBucketManager:
             if progress_cb:
                 progress_cb(0, f'Downloading {filename}…')
 
-            with open(filepath, 'wb') as f:
+            with open(temp_path, 'wb') as f:
                 for chunk in response.iter_content(chunk_size=8192):
                     if cancel is not None and cancel.is_set():
                         raise JobCancelled()
@@ -18484,10 +20032,10 @@ class JarBucketManager:
 
             # Verify hash if available
             if download_info.get('hash'):
-                file_hash = self._calculate_hash(filepath, download_info.get('hashType', 'sha256'))
+                file_hash = self._calculate_hash(temp_path, download_info.get('hashType', 'sha256'))
                 if file_hash != download_info['hash']:
-                    filepath.unlink()  # Delete mismatched file
-                    return {'success': False, 'error': 'Hash verification failed'}
+                    return failed('Hash verification failed')
+            os.replace(temp_path, filepath)
 
             if progress_id:
                 self.update_progress(
@@ -18509,24 +20057,16 @@ class JarBucketManager:
             }
 
         except JobCancelled:
-            # Cooperative cancel: drop the partial file and let the job manager
-            # mark the task cancelled (never swallowed by the generic handler below).
-            if filepath.exists():
-                filepath.unlink()
+            # Let the job manager mark the task cancelled (never swallowed by
+            # the generic handler below).
             raise
         except requests.exceptions.RequestException as e:
-            if filepath.exists():
-                filepath.unlink()
-            if progress_id:
-                self.update_progress(progress_id, status='error', error=str(e))
-            return {'success': False, 'error': f'Download failed: {str(e)}'}
+            return failed(f'Download failed: {str(e)}')
         except Exception as e:
-            if filepath.exists():
-                filepath.unlink()
-            if progress_id:
-                self.update_progress(progress_id, status='error', error=str(e))
-            return {'success': False, 'error': f'Error: {str(e)}'}
-    
+            return failed(f'Error: {str(e)}')
+        finally:
+            temp_path.unlink(missing_ok=True)
+
     def _calculate_hash(self, filepath, hash_type='sha256'):
         """Calculate file hash"""
         if hash_type == 'sha1':
@@ -19568,6 +21108,7 @@ def _graceful_shutdown(signum=None, frame=None):
     Sends the 'stop' command to each server and waits up to 60 seconds for
     them to save and shut down before allowing the process to end.
     """
+    server_manager.shutting_down = True
     stats_manager.stop()
 
     running_ids = [
@@ -19584,6 +21125,7 @@ def _graceful_shutdown(signum=None, frame=None):
                     cfg = server_manager.get_server_config(server_id)
                     name = cfg.get('name', server_id) if cfg else server_id
                     print(f"[Shutdown] Sending stop to '{name}' ({server_id})")
+                    inst._intentional_stop = True
                     inst.send_command('stop')
             except Exception as e:
                 print(f"[Shutdown] Error stopping {server_id}: {e}")
@@ -19593,7 +21135,7 @@ def _graceful_shutdown(signum=None, frame=None):
         while time.time() < deadline:
             if not any(
                 inst.is_running()
-                for inst in server_manager.servers.values()
+                for inst in list(server_manager.servers.values())
             ):
                 break
             time.sleep(1)

@@ -131,6 +131,7 @@
               <span id="status-indicator" class="status-stopped">●</span>
               <span id="status-text">Stopped</span>
             </div>
+            <div id="server-usage" class="server-usage" style="display: none;"></div>
           </div>
           <div class="server-actions">
             <button id="start-btn" class="btn btn-success">Start</button>
@@ -142,6 +143,8 @@
             <button id="delete-server-btn" class="btn btn-danger btn-small">🗑️</button>
           </div>
         </header>
+
+        <div id="rollback-banner" class="rollback-banner" role="status" style="display: none;"></div>
 
         <nav class="tabs">
           <button class="tab-button active" data-tab="terminal">Terminal</button>
@@ -689,6 +692,7 @@
         <div id="backups-tab" class="tab-content">
           <div class="backup-controls">
             <button id="create-backup-btn" class="btn btn-success" onclick="openCreateBackupModal()">Create Backup</button>
+            <button class="btn btn-primary" onclick="openRestorePointModal()" title="Back up now, before you change something">📍 Create Restore Point</button>
             <button id="schedule-backup-btn" class="btn btn-primary">📅 Schedule Backup</button>
             <button class="btn" onclick="triggerImportBackup()">📥 Import Backup</button>
             <input type="file" id="import-backup-input" accept=".zip" style="display:none" onchange="importBackup(this)">
@@ -721,6 +725,26 @@
               </thead>
               <tbody id="backup-list">
               </tbody>
+            </table>
+          </div>
+
+          <!-- Rollback Points -->
+          <div class="backup-history-section">
+            <div class="section-subheader static">
+              <span>↩️ Rollback Points</span>
+            </div>
+            <p class="section-note">Backups taken before a change. MServer makes one before every version change. If the server crashes afterwards, it offers to undo that change.</p>
+            <table class="backup-table">
+              <thead>
+                <tr>
+                  <th>Before</th>
+                  <th>Created</th>
+                  <th>Size</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="rollback-list"></tbody>
             </table>
           </div>
 
@@ -1286,7 +1310,7 @@
 
                   <div class="form-field">
                     <label for="input-category">Category</label>
-                    <select id="input-category" class="form-control">
+                    <select id="input-category" class="form-control" onchange="updateLimitHints()">
                       <option value="unmodded">Java (Vanilla)</option>
                       <option value="modded">Java (Modded — Paper, Folia, Purpur, etc.)</option>
                       <option value="bedrock">Bedrock</option>
@@ -1331,7 +1355,7 @@
                       </div>
                       <div class="ram-field">
                         <label for="input-max-ram">Max RAM</label>
-                        <select id="input-max-ram" class="form-control">
+                        <select id="input-max-ram" class="form-control" onchange="updateLimitHints()">
                           <option value="1G">1 GB</option>
                           <option value="2G" selected>2 GB</option>
                           <option value="3G">3 GB</option>
@@ -1360,6 +1384,41 @@
                       <button type="button" class="help-icon" data-tip="Start this server 15 seconds after MServer starts, e.g. after a host reboot." aria-label="More information">?</button>
                     </label>
                   </div>
+
+                  <!-- Crash recovery and resource limits -->
+                  <fieldset class="form-field limits-fieldset">
+                    <legend>Crash recovery and limits</legend>
+                    <label class="switch-row">
+                      <input type="checkbox" id="input-auto-restart" onchange="updateLimitHints()">
+                      <span class="switch-label">Restart automatically after a crash</span>
+                      <button type="button" class="help-icon" data-tip="Also restarts a server that is still running but has stopped answering. A normal stop is never undone." aria-label="More information">?</button>
+                    </label>
+                    <div class="limits-grid">
+                      <div>
+                        <label for="input-restart-attempts">Restarts per <span id="restart-window-text">hour</span></label>
+                        <input type="number" id="input-restart-attempts" class="form-control" min="1" max="20" value="3">
+                        <small class="field-hint">After this many, MServer leaves it stopped and alerts you</small>
+                      </div>
+                      <div>
+                        <label for="input-cpu-limit">CPU limit (%) <span class="opt-tag">optional</span></label>
+                        <input type="number" id="input-cpu-limit" class="form-control" min="1" max="100" placeholder="No limit" oninput="updateLimitHints()">
+                        <small class="field-hint" id="cpu-limit-hint"></small>
+                      </div>
+                      <div>
+                        <label for="input-memory-limit">Memory limit (MB) <span class="opt-tag">optional</span></label>
+                        <input type="number" id="input-memory-limit" class="form-control" min="256" max="1048576" placeholder="No limit" oninput="updateLimitHints()">
+                        <small class="field-hint" id="memory-limit-hint"></small>
+                      </div>
+                      <div>
+                        <label for="input-limit-action">When memory goes over the limit</label>
+                        <select id="input-limit-action" class="form-control">
+                          <option value="warn">Alert the owner and admins</option>
+                          <option value="stop">Alert them and stop the server</option>
+                        </select>
+                      </div>
+                    </div>
+                    <small class="field-hint">Memory and CPU limits apply from the server's next start.</small>
+                  </fieldset>
 
                   <!-- Sharing (edit mode only; shown to the owner and to users who can access all servers) -->
                   <div class="form-field" id="server-sharing-field" style="display: none;">
@@ -1957,6 +2016,29 @@
       </div>
     </div>
     
+    <!-- Create Restore Point Modal -->
+    <div id="restore-point-modal" class="modal">
+      <div class="modal-content modal-small">
+        <div class="modal-header">
+          <h2>📍 Create Restore Point</h2>
+          <button class="close-btn" onclick="closeRestorePointModal()">&times;</button>
+        </div>
+        <form onsubmit="createRestorePoint(event)">
+          <div class="modal-body" style="padding: 20px;">
+            <div class="form-group">
+              <label for="restore-point-label">What are you about to change?</label>
+              <input type="text" id="restore-point-label" class="form-control" maxlength="120" placeholder="e.g. Adding new mods" autocomplete="off">
+              <small class="form-help">Shown in the list of rollback points. A running server is stopped for the backup and started again afterwards.</small>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="submit" class="btn btn-success">Create Restore Point</button>
+            <button type="button" class="btn" onclick="closeRestorePointModal()">Cancel</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <!-- Restore Confirm Modal -->
     <div id="restore-confirm-modal" class="modal">
       <div class="modal-content modal-small">

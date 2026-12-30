@@ -1,45 +1,54 @@
 # MServer - Python Dependencies
 
+# Floors exclude releases with known security fixes missing (Werkzeug, requests,
+# gunicorn, Jinja2, urllib3), so a fresh install or `pip install -r` on an old
+# venv upgrades past them.
 # Upper bounds are pinned one major version above the tested floor, so a
 # `pip install -U` (or a fresh install) can't silently pull in a breaking
 # major release — bump the bound deliberately after testing against it.
 
 # Web framework
-Flask>=3.0.0,<4.0.0
-Flask-SocketIO>=5.3.6,<6.0.0
-python-socketio>=5.10.0,<6.0.0
-python-engineio>=4.8.0,<5.0.0
+Flask>=3.1.0,<4.0.0
+Flask-SocketIO>=5.5.0,<6.0.0
+python-socketio>=5.12.0,<6.0.0
+python-engineio>=4.11.0,<5.0.0
 
 # Environment variables
 python-dotenv>=1.0.0,<2.0.0
 
+# Transitive, pinned for security: Jinja2 renders operator-editable email
+# templates in its sandbox (sandbox-escape fixes up to 3.1.6); urllib3 backs
+# requests (redirect/decompression fixes in 2.5.0).
+Jinja2>=3.1.6,<4.0.0
+urllib3>=2.5.0,<3.0.0
+
 # CSRF Protection
-Flask-WTF>=1.2.0,<2.0.0
+Flask-WTF>=1.2.2,<2.0.0
 
 # WebSocket support (simple-websocket provides real WebSocket in threading mode)
-simple-websocket>=1.0.0,<2.0.0
+simple-websocket>=1.1.0,<2.0.0
 
 # Rate limiting
 Flask-Limiter>=3.5.0,<5.0.0
 
 # File upload security
-Werkzeug>=3.0.0,<4.0.0
+Werkzeug>=3.1.4,<4.0.0
 
 # HTTP requests for JAR downloads and client communication
-requests>=2.31.0,<3.0.0
+requests>=2.32.4,<3.0.0
 
 # MFA/TOTP support
 pyotp>=2.9.0,<3.0.0
 qrcode[pil]>=7.4.2,<9.0.0
 
 # Task scheduling for automated backups and tasks
-APScheduler>=3.10.0,<4.0.0
+APScheduler>=3.10.4,<4.0.0
 
 # WSGI server for production (optional - built-in server works for most deployments)
-gunicorn>=21.2.0,<27.0.0
+gunicorn>=23.0.0,<27.0.0
 
 # System monitoring (CPU, RAM, disk)
-psutil>=5.9.0,<8.0.0
+psutil>=6.0.0,<8.0.0
 
 # Optional: S3 external backup storage support
 # Uncomment or install separately if you want to use S3/S3-compatible external backup destinations:

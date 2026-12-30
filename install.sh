@@ -322,28 +322,16 @@ install_hostctl_helper() {
     print_info "Installing host-control helper to $HOSTCTL_DEST..."
     install -o root -g root -m 0755 "$src" "$HOSTCTL_DEST"
 
-    # Scoped sudoers rule: www-data may run ONLY the helper, authenticating with
-    # the root password (rootpw) — www-data itself has no password. Validate with
-    # visudo before installing so a bad rule can never lock out sudo.
-    print_info "Installing sudoers rule ($SUDOERS_FILE)..."
-    local tmp
-    tmp="$(mktemp)"
-    cat > "$tmp" <<EOF
-# MServer — allow the panel (www-data) to run ONLY the host-control helper,
-# authenticating with the root password. Managed by install.sh; do not edit.
-Defaults:www-data rootpw
-Defaults:www-data !requiretty
-www-data ALL=(root) $HOSTCTL_DEST
-EOF
-    if visudo -cf "$tmp" >/dev/null 2>&1; then
-        install -o root -g root -m 0440 "$tmp" "$SUDOERS_FILE"
-        rm -f "$tmp"
+    # The helper owns its sudoers rule and job/state directories, so the panel's
+    # self-update can refresh them too. www-data may run only the helper, with
+    # the root password (rootpw) — except the read-only `start os-check`.
+    print_info "Installing sudoers rule + job directories..."
+    if SUDO_USER= "$HOSTCTL_DEST" setup; then
         print_success "Host-control helper + sudoers rule installed"
-        print_info "Panel OS updates require the root account to have a password set."
+        print_info "Panel OS/app updates require the root account to have a password set."
     else
-        rm -f "$tmp"
-        print_error "Generated sudoers rule failed validation — NOT installing it."
-        print_warning "Panel-driven OS updates will be unavailable."
+        print_error "Host-control setup failed — sudoers rule NOT installed."
+        print_warning "Panel-driven updates will be unavailable."
     fi
 }
 
@@ -403,11 +391,16 @@ create_directories() {
 set_permissions() {
     print_info "Setting permissions..."
     chown -R www-data:www-data "$INSTALL_DIR"
-    chmod -R 755 "$INSTALL_DIR"
+    # Not world-readable: the directory holds the database (password hashes, MFA
+    # secrets), settings.json (SMTP/storage credentials) and server backups.
+    chmod -R u+rwX,go-w,o-rwx "$INSTALL_DIR"
     # Secure sensitive files
-    if [ -f "$INSTALL_DIR/.env" ]; then
-        chmod 600 "$INSTALL_DIR/.env"
-    fi
+    local secret
+    for secret in .env msc.db msc.db-wal msc.db-shm settings.json; do
+        if [ -f "$INSTALL_DIR/$secret" ]; then
+            chmod 600 "$INSTALL_DIR/$secret"
+        fi
+    done
     print_success "Permissions configured"
 }
 
@@ -430,6 +423,9 @@ WorkingDirectory=$INSTALL_DIR
 ExecStart=$exec_start
 Restart=always
 RestartSec=10
+# On stop the panel saves and stops every Minecraft server first
+# (STOP_TIMEOUT_SECONDS in .env, 60 by default).
+TimeoutStopSec=180
 StandardOutput=syslog
 StandardError=syslog
 SyslogIdentifier=mserver
@@ -748,8 +744,9 @@ do_update() {
     )
     
     # Create temporary backup directory
-    local backup_dir="/tmp/mserver_update_backup_$$"
-    mkdir -p "$backup_dir"
+    # mktemp: a private directory (0700), under a name no one else can predict.
+    local backup_dir
+    backup_dir=$(mktemp -d /var/tmp/mserver_update_backup.XXXXXX)
     print_info "Creating temporary backup of critical files..."
     
     for file in "${preserve_files[@]}"; do
@@ -793,10 +790,19 @@ do_update() {
 
         # Update frontend files (THIS IS CRITICAL FOR YOUR CHANGES)
         if [ -d "$SCRIPT_DIR/public" ]; then
-            print_info "Removing old frontend files..."
-            rm -rf "$INSTALL_DIR/public"
             print_info "Copying new frontend files..."
-            cp -rf "$SCRIPT_DIR/public" "$INSTALL_DIR/"
+            rm -rf "$INSTALL_DIR/public.new"
+            cp -r "$SCRIPT_DIR/public" "$INSTALL_DIR/public.new"
+            # Uploaded through the panel, so not part of the source tree
+            local kept
+            for kept in resourcepacks favicons; do
+                if [ -d "$INSTALL_DIR/public/$kept" ]; then
+                    rm -rf "$INSTALL_DIR/public.new/$kept"
+                    cp -a "$INSTALL_DIR/public/$kept" "$INSTALL_DIR/public.new/$kept"
+                fi
+            done
+            rm -rf "$INSTALL_DIR/public"
+            mv "$INSTALL_DIR/public.new" "$INSTALL_DIR/public"
             # Verify the copy succeeded and show file count
             if [ -d "$INSTALL_DIR/public" ]; then
                 local file_count=$(find "$INSTALL_DIR/public" -type f | wc -l)
@@ -813,8 +819,9 @@ do_update() {
         
         # Update configs directory (templates only)
         if [ -d "$SCRIPT_DIR/configs" ]; then
-            rm -rf "$INSTALL_DIR/configs"
-            cp -r "$SCRIPT_DIR/configs" "$INSTALL_DIR/"
+            # Merged: the panel keeps the operator's download links here
+            mkdir -p "$INSTALL_DIR/configs"
+            cp -r "$SCRIPT_DIR/configs/." "$INSTALL_DIR/configs/"
             print_success "  Updated: configs/ (templates)"
         fi
         
@@ -1028,6 +1035,8 @@ do_uninstall() {
         print_info "Removing host-control helper ($HOSTCTL_DEST)..."
         rm -f "$HOSTCTL_DEST"
     fi
+    # Job logs and the app-update staging/rollback area.
+    rm -rf /var/log/mserver-hostctl /var/lib/mserver-hostctl
     
     echo ""
     print_success "MServer has been uninstalled"

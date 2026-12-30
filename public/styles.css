@@ -977,6 +977,112 @@ body {
 }
 
 /* Backup Schedule Status */
+.section-subheader.static:hover {
+  background: #0f3460;
+}
+
+.section-note {
+  margin: 0;
+  padding: 10px 15px;
+  font-size: 13px;
+  color: var(--color-muted);
+}
+
+/* ── Rollback banner (below the server header) ── */
+.rollback-banner {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 30px;
+  font-size: 14px;
+  background: rgba(59, 130, 246, 0.15);
+  border-bottom: 1px solid rgba(59, 130, 246, 0.5);
+}
+
+@media (max-width: 768px) {
+  .rollback-banner { padding: 10px 12px; }
+}
+
+.rollback-banner.failed {
+  background: rgba(239, 68, 68, 0.18);
+  border-bottom-color: rgba(239, 68, 68, 0.6);
+}
+
+.rollback-banner-text {
+  flex: 1 1 320px;
+}
+
+.rollback-banner-actions {
+  display: flex;
+  gap: 8px;
+}
+
+/* ── Live usage in the server header ── */
+.server-usage {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--color-secondary);
+}
+
+.usage-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.usage-meter {
+  display: inline-block;
+  width: 60px;
+  height: 6px;
+  background: rgba(255, 255, 255, 0.15);
+  overflow: hidden;
+}
+
+.usage-meter > span {
+  display: block;
+  height: 100%;
+  background: #45d17a;
+}
+
+.usage-item.near { color: #f59e0b; }
+.usage-item.near .usage-meter > span { background: #f59e0b; }
+.usage-item.over { color: #ff6b6b; }
+.usage-item.over .usage-meter > span { background: #ff6b6b; }
+
+/* ── Crash recovery and limits in the edit form ── */
+.form-field.limits-fieldset {
+  border: 1px solid var(--color-border);
+  padding: 12px 14px;
+  min-width: 0;
+}
+
+.limits-fieldset legend,
+.limits-grid label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.limits-fieldset legend {
+  padding: 0 6px;
+}
+
+.limits-grid label {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.limits-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 14px;
+  margin: 12px 0;
+}
+
 .schedule-status {
   display: flex;
   justify-content: space-between;
@@ -6641,7 +6747,9 @@ select.form-control:disabled {
   border-radius: 4px;
   font-size: 0.82rem;
   font-family: monospace;
-  max-height: 120px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
   overflow-y: auto;
 }
 .pending-action-actions {

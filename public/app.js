@@ -707,7 +707,9 @@ function connectWebSocket() {
       if (data.type === 'status') {
         const status = data.status || (data.running ? 'running' : 'stopped');
         updateServerStatus(status, data.running);
+        loadServerUsage();
       }
+      if (data.type === 'rollback_points') loadRollbackPoints();
     }
     // Update server list status
     if (data.type === 'status') {
@@ -811,9 +813,10 @@ function onJobFinished(job) {
   }
 
   // Refresh affected views.
-  if ((job.type === 'backup' || job.type === 'restore') &&
+  if (['backup', 'restore', 'rollback'].includes(job.type) &&
       job.status === 'completed' && job.serverId === currentServerId) {
-    if (typeof loadBackups === 'function') loadBackups();
+    loadBackups();
+    if (job.type !== 'backup') loadServerDetails(); // the version may have changed
   }
   if (job.type === 'delete_server' && job.status === 'completed') {
     loadServers();
@@ -1031,15 +1034,17 @@ function renderServerList() {
       'starting': 'status-starting',
       'running': 'status-running',
       'stopping': 'status-stopping',
-      'unresponsive': 'status-unresponsive'
+      'unresponsive': 'status-unresponsive',
+      'restarting': 'status-starting'
     };
     
     const statusTexts = {
       'stopped': 'Stopped',
       'starting': 'Starting...',
-      'running': server.port ? `Running - ${server.port}` : 'Running',
+      'running': server.port ? `Running - ${escapeHtml(String(server.port))}` : 'Running',
       'stopping': 'Stopping...',
-      'unresponsive': 'Unresponsive'
+      'unresponsive': 'Unresponsive',
+      'restarting': 'Crashed - restarting...'
     };
     
     return `
@@ -1070,6 +1075,8 @@ function updateServerInList(serverId, isRunning, status) {
 async function selectServer(serverId) {
   currentServerId = serverId;
   currentServerCategory = null;  // set from the server details fetch below
+  renderServerUsage(null);
+  renderRollbackPoints(null);
   currentPath = '';
   backupHistoryLoaded = false;  // Reset history state on server change
   
@@ -1111,6 +1118,8 @@ async function loadServerDetails() {
     document.getElementById('server-name').textContent = _nameParts.join(' - ');
     const status = server.status || (server.running ? 'running' : 'stopped');
     updateServerStatus(status, server.running);
+    loadServerUsage();
+    loadRollbackPoints();
     
     // Show/hide Mods tab based on server category
     const modsTabBtn = document.getElementById('mods-tab-btn');
@@ -1159,6 +1168,208 @@ async function loadServerDetails() {
   }
 }
 
+// ==================== Resource Usage ====================
+
+async function loadServerUsage() {
+  const serverId = currentServerId;
+  if (!serverId) return;
+  try {
+    const data = await apiRequest(`/api/servers/${serverId}/resources`);
+    if (serverId === currentServerId) renderServerUsage(data);
+  } catch (error) {
+    console.error('Failed to load resource usage:', error);
+  }
+}
+
+// "2 hours", "hour", "30 minutes": the period the restart budget counts over.
+function crashWindowText(seconds) {
+  if (seconds === 3600) return 'hour';
+  return seconds % 3600 === 0 ? `${seconds / 3600} hours` : `${Math.round(seconds / 60)} minutes`;
+}
+
+function renderServerUsage(data) {
+  const el = document.getElementById('server-usage');
+  const items = [];
+  const usage = (data && data.running && data.usage) || {};
+  const limits = (data && data.limits) || {};
+
+  if (usage.memoryBytes !== undefined) {
+    const limit = limits.memoryLimitMb * 1024 * 1024;
+    const share = limit ? usage.memoryBytes / limit * 100 : 0;
+    const level = share > 100 ? 'over' : share > 85 ? 'near' : '';
+    items.push(`<span class="usage-item ${level}">Memory ${formatBytes(usage.memoryBytes)}${limit
+      ? ` of ${formatBytes(limit)}<span class="usage-meter"><span style="width:${Math.min(100, share).toFixed(0)}%"></span></span>`
+      : ''}</span>`);
+    const cores = limits.cpuAffinity ? limits.cpuAffinity.length : 0;
+    items.push(`<span class="usage-item" title="Share of the whole machine">CPU ${usage.cpuPercent}%${cores
+      ? ` (limited to ${cores} of ${limits.hostCores} cores)` : ''}</span>`);
+  }
+  if (data && data.restartsUsed > 0) {
+    items.push(`<span class="usage-item near">Restarted after a crash ${data.restartsUsed} of ${data.restartAttempts} times in the last ${crashWindowText(data.crashWindowSeconds)}</span>`);
+  }
+  el.innerHTML = items.join('');
+  el.style.display = items.length ? '' : 'none';
+}
+
+// The server measures itself every 10 seconds; no point in asking more often.
+setInterval(() => {
+  if (currentServerId && lastServerRunning && !document.hidden) loadServerUsage();
+}, 10000);
+
+// ==================== Rollback Points ====================
+
+let _rollbackPoints = [];
+
+const ROLLBACK_STATUS = {
+  pending: ['Being watched', 'badge-info'],
+  verified: ['No crash since', 'badge-success'],
+  failed: ['Crashed afterwards', 'badge-danger'],
+  rolled_back: ['Rolled back', 'badge-secondary'],
+  dismissed: ['Dismissed', 'badge-secondary']
+};
+
+async function loadRollbackPoints() {
+  const serverId = currentServerId;
+  if (!serverId) return;
+  try {
+    const data = await apiRequest(`/api/servers/${serverId}/rollback-points`);
+    if (serverId === currentServerId) renderRollbackPoints(data);
+  } catch (error) {
+    console.error('Failed to load rollback points:', error);
+  }
+}
+
+// Pass null while another server's points are being fetched.
+function renderRollbackPoints(data) {
+  _rollbackPoints = data ? data.points : [];
+  renderRollbackBanner(data);
+
+  const list = document.getElementById('rollback-list');
+  if (_rollbackPoints.length === 0) {
+    list.innerHTML = `<tr><td colspan="5" class="empty-message">${data ? 'No rollback points yet' : 'Loading…'}</td></tr>`;
+    return;
+  }
+  list.innerHTML = _rollbackPoints.map(p => {
+    const [statusText, statusClass] = ROLLBACK_STATUS[p.status] || [p.status, 'badge-secondary'];
+    const id = escapeAttr(p.id);
+    return `
+      <tr>
+        <td>${escapeHtml(p.label || p.backupName)}</td>
+        <td>${formatDateTime(p.created)}</td>
+        <td>${p.backupExists ? formatBytes(p.backupSize) : '<span class="badge badge-warning">Backup deleted</span>'}</td>
+        <td><span class="badge ${statusClass}" title="${escapeAttrValue(p.detail || '')}">${escapeHtml(statusText)}</span></td>
+        <td>
+          <div class="file-actions-cell">
+            ${p.backupExists ? `<button class="btn btn-success btn-small action-btn" onclick="rollBackTo('${id}')">Roll Back</button>` : ''}
+            <button class="btn btn-small action-btn" onclick="deleteRollbackPoint('${id}')" title="Remove from this list. The backup is kept.">Remove</button>
+          </div>
+        </td>
+      </tr>`;
+  }).join('');
+}
+
+function renderRollbackBanner(data) {
+  const banner = document.getElementById('rollback-banner');
+  const point = data && data.openPoint;
+  const failed = point && point.status === 'failed';
+  // A manual restore point that is still being watched is nothing to announce.
+  if (!point || (!failed && point.kind === 'manual')) {
+    banner.style.display = 'none';
+    banner.innerHTML = '';
+    return;
+  }
+
+  const label = escapeHtml(point.label || point.backupName);
+  const after = point.kind === 'manual' ? `after the restore point “${label}”` : `after “${label}”`;
+  const minutes = Math.max(1, Math.round(data.healthWindowSeconds / 60));
+  const text = failed
+    ? `<strong>The server crashed ${after}.</strong> It ${escapeHtml(point.detail || 'stopped unexpectedly')}. ${point.backupExists
+        ? 'You can go back to how it was before.' : 'The backup from before has been deleted, so this can’t be undone here.'}`
+    : `<strong>${label} is done.</strong> MServer is watching for a crash until the server has run for ${minutes} minute${minutes === 1 ? '' : 's'}.`;
+  banner.className = `rollback-banner${failed ? ' failed' : ''}`;
+  banner.innerHTML = `
+    <span class="rollback-banner-text">${text}</span>
+    <span class="rollback-banner-actions">
+      ${point.backupExists ? `<button class="btn btn-small ${failed ? 'btn-success' : ''}" onclick="rollBackTo('${escapeAttr(point.id)}')">↩️ Roll Back</button>` : ''}
+      <button class="btn btn-small" onclick="dismissRollbackPoint('${escapeAttr(point.id)}')">${failed ? 'Keep the Change' : 'Hide'}</button>
+    </span>`;
+  banner.style.display = '';
+}
+
+async function rollBackTo(pointId) {
+  const point = _rollbackPoints.find(p => p.id === pointId);
+  if (!currentServerId || !point) return;
+  const serverId = currentServerId;
+  if (!await confirmAction(
+    `This puts all of the server's files back to how they were on ${formatDateTime(point.created)}, before “${point.label || point.backupName}”. `
+    + 'Everything since then is lost, including what players built. Create a backup first if you may want it back. A running server is stopped and started again.',
+    { title: 'Roll Back', icon: '↩️', okText: 'Roll Back' })) return;
+
+  try {
+    const result = await apiRequest(`/api/servers/${serverId}/rollback-points/${pointId}/restore`, { method: 'POST' });
+    if (result.pending) return;
+    showNotification('↩️ Rollback started. See Tasks for progress.', 'info');
+    openJobsPanel();
+  } catch (error) {
+    showNotification('Failed to roll back: ' + error.message, 'error');
+  }
+}
+
+async function dismissRollbackPoint(pointId) {
+  if (!currentServerId) return;
+  try {
+    await apiRequest(`/api/servers/${currentServerId}/rollback-points/${pointId}/dismiss`, { method: 'POST' });
+    loadRollbackPoints();
+  } catch (error) {
+    showNotification('Failed to dismiss: ' + error.message, 'error');
+  }
+}
+
+async function deleteRollbackPoint(pointId) {
+  const point = _rollbackPoints.find(p => p.id === pointId);
+  if (!currentServerId || !point) return;
+  const serverId = currentServerId;
+  if (!await confirmAction(
+    `Remove “${point.label || point.backupName}” from the rollback points?${point.backupExists ? ' Its backup stays in the Backups list.' : ''}`,
+    { title: 'Remove Rollback Point', icon: '🗑️', okText: 'Remove' })) return;
+  try {
+    await apiRequest(`/api/servers/${serverId}/rollback-points/${pointId}`, { method: 'DELETE' });
+    loadRollbackPoints();
+  } catch (error) {
+    showNotification('Failed to remove: ' + error.message, 'error');
+  }
+}
+
+function openRestorePointModal() {
+  if (!currentServerId) return;
+  const input = document.getElementById('restore-point-label');
+  input.value = '';
+  document.getElementById('restore-point-modal').classList.add('active');
+  input.focus();
+}
+
+function closeRestorePointModal() {
+  document.getElementById('restore-point-modal').classList.remove('active');
+}
+
+async function createRestorePoint(e) {
+  e.preventDefault();
+  if (!currentServerId) return;
+  const label = document.getElementById('restore-point-label').value.trim();
+  closeRestorePointModal();
+  try {
+    const result = await apiRequest(`/api/servers/${currentServerId}/rollback-points`, {
+      method: 'POST',
+      body: JSON.stringify({ label })
+    });
+    if (result.pending) return;
+    showNotification('📍 Creating the restore point. See Tasks for progress.', 'info');
+    openJobsPanel();
+  } catch (error) {
+    showNotification('Failed to create the restore point: ' + error.message, 'error');
+  }
+}
+
 // Shows/hides the disconnected-websocket banner above the terminal (issue #21).
 // Pass null/empty to hide it.
 function setWsBanner(message) {
@@ -1192,7 +1403,8 @@ function updateServerStatus(status, isRunning) {
     'starting': 'status-starting',
     'running': 'status-running',
     'stopping': 'status-stopping',
-    'unresponsive': 'status-unresponsive'
+    'unresponsive': 'status-unresponsive',
+    'restarting': 'status-starting'
   };
   
   const statusTexts = {
@@ -1200,16 +1412,19 @@ function updateServerStatus(status, isRunning) {
     'starting': 'Starting...',
     'running': 'Running',
     'stopping': 'Stopping...',
-    'unresponsive': 'Unresponsive'
+    'unresponsive': 'Unresponsive',
+    'restarting': 'Crashed, restarting shortly (Stop cancels)'
   };
   
   indicator.className = statusClasses[status] || 'status-stopped';
   text.textContent = statusTexts[status] || 'Unknown';
   
   // Button states based on status
-  const canStart = status === 'stopped';
+  // 'restarting': crashed, waiting for its automatic restart. No process yet,
+  // so it can be started right away or stopped (which cancels the restart).
+  const canStart = status === 'stopped' || status === 'restarting';
   const canRestart = status === 'running';
-  const canStop = status === 'running' || status === 'unresponsive';
+  const canStop = status === 'running' || status === 'unresponsive' || status === 'restarting';
   const canKill = status === 'starting' || status === 'running' || status === 'stopping' || status === 'unresponsive';
   // Command input additionally requires a live websocket, since commands are sent via socket.emit (issue #21).
   const canCommand = status === 'running' && wsConnected;
@@ -1324,7 +1539,7 @@ function showMissingFieldsModal(missingFields, currentData) {
         `;
         break;
       case 'Owner':
-        inputHtml = `<input type="text" id="missing-${field}" class="form-control" placeholder="Username" value="${currentUser?.username || 'admin'}" required>`;
+        inputHtml = `<input type="text" id="missing-${field}" class="form-control" placeholder="Username" value="${escapeAttrValue(currentUser?.username || 'admin')}" required>`;
         break;
       case 'ServerName':
         inputHtml = `<input type="text" id="missing-${field}" class="form-control" placeholder="Server name" value="${escapeAttrValue(server?.name || '')}" required>`;
@@ -1390,12 +1605,13 @@ async function submitMissingFields(e) {
   }
   
   try {
-    await apiRequest(`/api/servers/${currentServerId}/managed/update`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/managed/update`, {
       method: 'POST',
       body: JSON.stringify(data)
     });
     
     closeMissingFieldsModal();
+    if (result.pending) return;
     showNotification('Configuration updated successfully', 'success');
     
     // Try starting the server again
@@ -1548,7 +1764,8 @@ async function stopServer() {
     const result = await apiRequest(`/api/servers/${currentServerId}/stop`, { method: 'POST' });
     if (result.pending) return;
     if (result.success) {
-      appendTerminalOutput('Stopping server gracefully...\n');
+      // The message differs when this cancelled a crashed server's restart.
+      appendTerminalOutput(`${result.message || 'Server stopping...'}\n`);
       setTimeout(() => loadServerDetails(), 2000);
     }
   } catch (error) {
@@ -1613,7 +1830,7 @@ async function startAllServers() {
 }
 
 async function stopAllServers() {
-  const runningServers = servers.filter(s => s.status === 'running' || s.status === 'starting');
+  const runningServers = servers.filter(s => ['running', 'starting', 'restarting'].includes(s.status));
   if (runningServers.length === 0) {
     showNotification('No servers are running', 'info');
     return;
@@ -3311,8 +3528,11 @@ async function createFreshServer(e) {
         const errorData = await uploadResponse.json().catch(() => ({}));
         throw new Error(errorData.error || 'Failed to upload JAR file');
       }
+      const uploadResult = await uploadResponse.json();
       
-      updateProgress('Server created successfully!', 100);
+      updateProgress(uploadResult.pending
+        ? 'Server created. Its JAR is waiting for admin approval.'
+        : 'Server created successfully!', 100);
       await new Promise(r => setTimeout(r, 1000));
       
       await loadServers();
@@ -3547,6 +3767,7 @@ async function importServer(e) {
       await loadServers();
       selectServer(result.serverId);
     }
+    if (result.warning) showNotification(result.warning, 'warning');
     
     closeServerModal();
     submitBtn.textContent = originalText;
@@ -3724,6 +3945,11 @@ async function importWorld(e) {
       selectServer(serverResult.serverId);
       closeServerModal();
       showNotification(`Server created but world import failed: ${worldResult.error}`, 'warning');
+    } else if (worldResult.pending) {
+      await loadServers();
+      selectServer(serverResult.serverId);
+      closeServerModal();
+      showNotification('Server created. Its world is waiting for admin approval.', 'info');
     } else {
       updateProgress('Server created with world!', 100);
       await new Promise(r => setTimeout(r, 800));
@@ -3737,6 +3963,67 @@ async function importWorld(e) {
     console.error('Failed to import world:', error);
     resetOnError(`Failed: ${error.message}`);
   }
+}
+
+// Selects a value even if it is not one of the options offered: a heap size
+// typed by hand would otherwise leave the box empty and be saved as nothing.
+function setSelectValue(id, value) {
+  const select = document.getElementById(id);
+  if (![...select.options].some(o => o.value === value)) {
+    select.add(new Option(value.replace(/G$/, ' GB').replace(/M$/, ' MB').replace(/K$/, ' KB'), value));
+  }
+  select.value = value;
+}
+
+let _hostCores = 0;
+
+// Fills the crash recovery and limit fields of the edit form.
+async function fillLimitFields(server) {
+  document.getElementById('input-auto-restart').checked = !!server.autoRestart;
+  document.getElementById('input-restart-attempts').value = server.restartAttempts || 3;
+  document.getElementById('input-memory-limit').value = server.memoryLimitMb || '';
+  document.getElementById('input-cpu-limit').value = server.cpuLimitPercent || '';
+  document.getElementById('input-limit-action').value = server.limitAction || 'warn';
+  updateLimitHints();
+  try {
+    const data = await apiRequest(`/api/servers/${server.id}/resources`);
+    _hostCores = data.limits.hostCores;
+    document.getElementById('restart-window-text').textContent = crashWindowText(data.crashWindowSeconds);
+    updateLimitHints();
+  } catch (error) {
+    console.error('Failed to load resource limits:', error);
+  }
+}
+
+// Says what the limits typed into the edit form will actually do.
+function updateLimitHints() {
+  const memory = numberInput('input-memory-limit', 0);
+  const cpu = numberInput('input-cpu-limit', 0);
+  const isBedrock = document.getElementById('input-category').value === 'bedrock';
+  const maxRam = document.getElementById('input-max-ram').value;
+  const heapMb = parseInt(maxRam, 10) * ({ G: 1024, K: 1 / 1024 }[maxRam.slice(-1)] || 1);
+
+  let memoryHint = 'Counts everything the server process uses';
+  if (memory > 0 && isBedrock) {
+    memoryHint = 'Bedrock can’t be held to a limit, only watched';
+  } else if (memory > 0 && heapMb > memory) {
+    memoryHint = `Java gets ${memory} MB instead of the ${maxRam.replace(/G$/, ' GB').replace(/M$/, ' MB')} Max RAM above`;
+  } else if (memory > 0) {
+    memoryHint = 'Java needs some memory on top of Max RAM, so leave some room above it';
+  }
+  document.getElementById('memory-limit-hint').textContent = memoryHint;
+
+  let cpuHint = 'Share of the whole machine';
+  if (_hostCores && cpu > 0) {
+    const cores = Math.max(1, Math.min(_hostCores, Math.round(_hostCores * cpu / 100)));
+    cpuHint = `The server may use ${cores} of this machine's ${_hostCores} cores`;
+  } else if (_hostCores) {
+    cpuHint += `, which has ${_hostCores} cores`;
+  }
+  document.getElementById('cpu-limit-hint').textContent = cpuHint;
+
+  document.getElementById('input-limit-action').disabled = memory <= 0;
+  document.getElementById('input-restart-attempts').disabled = !document.getElementById('input-auto-restart').checked;
 }
 
 async function openEditServerModal() {
@@ -3776,8 +4063,8 @@ async function openEditServerModal() {
       .replace(/-Xmx\d+[GMK]/gi, '')
       .trim();
     
-    document.getElementById('input-min-ram').value = minRamMatch ? minRamMatch[1] : '1G';
-    document.getElementById('input-max-ram').value = maxRamMatch ? maxRamMatch[1] : '2G';
+    setSelectValue('input-min-ram', minRamMatch ? minRamMatch[1].toUpperCase() : '1G');
+    setSelectValue('input-max-ram', maxRamMatch ? maxRamMatch[1].toUpperCase() : '2G');
     document.getElementById('input-jvm-args').value = extraArgs;
     // Show version management section and load current version + AutoStart from managed.conf
     const versionSection = document.getElementById('version-management-section');
@@ -3786,6 +4073,7 @@ async function openEditServerModal() {
     // Default autoStart from config.json; may be overridden by managed.conf below
     document.getElementById('input-auto-start').checked = !!server.autoStart;
 
+    fillLimitFields(server);
     loadServerSharing(currentServerId);
 
     const publicModsField = document.getElementById('public-mods-field');
@@ -4072,7 +4360,9 @@ async function submitVersionChange(e) {
       })
     });
 
-    if (result.success) {
+    if (result.pending) {
+      closeVersionChangeModal();
+    } else if (result.success) {
       showNotification(`Version changed successfully from ${result.oldVersion} to ${result.newVersion}`, 'success');
       // Surface the one-way conversion / downgrade warning returned by the server.
       if (result.warning) {
@@ -4118,7 +4408,12 @@ async function saveServer(e) {
     executable: executable,
     javaArgs: isBedrock ? '' : javaArgs,
     category: category,
-    autoStart: document.getElementById('input-auto-start').checked
+    autoStart: document.getElementById('input-auto-start').checked,
+    autoRestart: document.getElementById('input-auto-restart').checked,
+    restartAttempts: numberInput('input-restart-attempts', 3),
+    memoryLimitMb: numberInput('input-memory-limit', 0),
+    cpuLimitPercent: numberInput('input-cpu-limit', 0),
+    limitAction: document.getElementById('input-limit-action').value
   };
   
   const publicModsField = document.getElementById('public-mods-field');
@@ -4757,12 +5052,13 @@ async function saveFile() {
   
   try {
     const content = document.getElementById('file-content').value;
-    await apiRequest(`/api/servers/${currentServerId}/files/write`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/files/write`, {
       method: 'POST',
       body: JSON.stringify({ path: currentEditingFile, content })
     });
     
     closeFileEditor();
+    if (result.pending) return;
     showNotification('File saved successfully', 'success');
   } catch (error) {
     console.error('Failed to save file:', error);
@@ -5156,7 +5452,7 @@ async function saveNbtFile() {
   if (!currentServerId || !currentNbtFile || !currentNbtData) return;
   
   try {
-    await apiRequest(`/api/servers/${currentServerId}/nbt/write`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/nbt/write`, {
       method: 'POST',
       body: JSON.stringify({
         path: currentNbtFile,
@@ -5165,6 +5461,7 @@ async function saveNbtFile() {
       })
     });
     
+    if (result.pending) return;
     showNotification('NBT file saved successfully', 'success');
   } catch (error) {
     console.error('Failed to save NBT file:', error);
@@ -5292,7 +5589,9 @@ async function uploadFile(file) {
     });
     
     const result = await response.json();
-    if (result.success) {
+    if (result.pending) {
+      showNotification(result.message, 'info');
+    } else if (result.success) {
       showNotification('File uploaded successfully', 'success');
       loadFiles(currentPath);
     } else {
@@ -5311,6 +5610,7 @@ async function loadBackups() {
   
   // Load schedule status
   loadBackupSchedule();
+  loadRollbackPoints();
   
   showTableSkeleton('backup-list', 4, 4);
   
@@ -5367,10 +5667,16 @@ function closeCreateBackupModal() {
   document.getElementById('create-backup-modal').classList.remove('active');
 }
 
+// Value of a number input; `fallback` only when it is not a number, so 0 stays 0.
+function numberInput(id, fallback) {
+  const value = parseInt(document.getElementById(id).value, 10);
+  return Number.isNaN(value) ? fallback : value;
+}
+
 async function createBackup() {
   if (!currentServerId) return;
 
-  const compressionLevel = parseInt(document.getElementById('backup-compression-level').value) || 6;
+  const compressionLevel = numberInput('backup-compression-level', 6);
   const customName = document.getElementById('backup-custom-name').value.trim();
 
   closeCreateBackupModal();
@@ -5414,16 +5720,17 @@ async function confirmRestore() {
   if (!currentServerId || !_restoreTargetName) return;
   const name = _restoreTargetName;
   closeRestoreModal();
-  showNotification('🔄 Restore started. The server will be stopped, files replaced, then restarted.', 'info');
   try {
-    await apiRequest(`/api/servers/${currentServerId}/backups/restore`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/backups/restore`, {
       method: 'POST',
       body: JSON.stringify({ name })
     });
+    if (result.pending) return;
+    showNotification('🔄 Restore started. The server will be stopped, files replaced, then restarted.', 'info');
     openJobsPanel();
   } catch (error) {
     console.error('Failed to start restore:', error);
-    showNotification('Failed to start restore', 'error');
+    showNotification('Failed to start restore: ' + error.message, 'error');
   }
 }
 
@@ -5461,7 +5768,7 @@ async function confirmRenameBackup() {
     loadBackups();
   } catch (error) {
     console.error('Failed to rename backup:', error);
-    showNotification('Failed to rename backup', 'error');
+    showNotification('Failed to rename backup: ' + error.message, 'error');
   }
 }
 
@@ -5493,7 +5800,9 @@ async function importBackupFile(file) {
       showNotification(`Import failed: ${result.error}`, 'error');
       return;
     }
-    if (result.success) {
+    if (result.pending) {
+      showNotification(result.message, 'info');
+    } else if (result.success) {
       showNotification(`✅ Backup imported: ${result.backup} (${formatBytes(result.size)})`, 'success');
       loadBackups();
     }
@@ -5684,7 +5993,7 @@ async function loadScheduleIntoModal() {
     if (data.schedule) {
       const s = data.schedule;
       document.getElementById('schedule-type').value = s.type || 'daily';
-      document.getElementById('schedule-hour').value = s.hour || 3;
+      document.getElementById('schedule-hour').value = s.hour ?? 3;
       document.getElementById('schedule-minute').value = s.minute || 0;
       document.getElementById('schedule-day').value = s.dayOfWeek || 0;
       document.getElementById('schedule-cron').value = s.cron || '';
@@ -5739,11 +6048,11 @@ async function saveSchedule() {
   const scheduleData = {
     enabled: true,
     type: type,
-    hour: parseInt(document.getElementById('schedule-hour').value) || 3,
+    hour: numberInput('schedule-hour', 3),
     minute: parseInt(document.getElementById('schedule-minute').value) || 0,
     dayOfWeek: parseInt(document.getElementById('schedule-day').value) || 0,
     cron: document.getElementById('schedule-cron').value,
-    compressionLevel: parseInt(document.getElementById('schedule-compression-level').value) || 6,
+    compressionLevel: numberInput('schedule-compression-level', 6),
     stopServer: document.getElementById('schedule-stop-server').checked,
     restartAfter: document.getElementById('schedule-restart-after').checked
   };
@@ -5754,14 +6063,16 @@ async function saveSchedule() {
       body: JSON.stringify(scheduleData)
     });
     
-    if (result.success) {
+    if (result.pending) {
+      closeScheduleModal();
+    } else if (result.success) {
       showNotification('Backup schedule saved successfully!', 'success');
       closeScheduleModal();
       loadBackupSchedule();
     }
   } catch (error) {
     console.error('Failed to save schedule:', error);
-    showNotification('Failed to save backup schedule', 'error');
+    showNotification('Failed to save backup schedule: ' + error.message, 'error');
   }
 }
 
@@ -5770,14 +6081,13 @@ async function deleteExpiredBackups() {
   if (!await confirmAction('Delete all backups beyond the retention limit for this server?', { title: 'Delete Expired Backups', icon: '🗑️', okText: 'Delete Expired', okClass: 'btn-danger' })) return;
   try {
     const result = await apiRequest(`/api/servers/${currentServerId}/backups/delete-expired`, { method: 'POST' });
-    if (result.success) {
+    if (result.success && !result.pending) {
       showNotification(`Deleted ${result.deleted} expired backup(s)`, 'success');
       loadBackups();
     }
   } catch (error) {
     console.error('Failed to delete expired backups:', error);
-    const msg = error?.data?.error || 'Failed to delete expired backups';
-    showNotification(msg, 'error');
+    showNotification(error.message || 'Failed to delete expired backups', 'error');
   }
 }
 
@@ -5998,17 +6308,17 @@ async function saveTask() {
     };
     
     if (editingTaskId) {
-      await apiRequest(`/api/servers/${currentServerId}/tasks/${editingTaskId}`, {
+      const result = await apiRequest(`/api/servers/${currentServerId}/tasks/${editingTaskId}`, {
         method: 'PUT',
         body: JSON.stringify(taskData)
       });
-      showNotification('Task updated successfully', 'success');
+      if (!result.pending) showNotification('Task updated successfully', 'success');
     } else {
-      await apiRequest(`/api/servers/${currentServerId}/tasks`, {
+      const result = await apiRequest(`/api/servers/${currentServerId}/tasks`, {
         method: 'POST',
         body: JSON.stringify(taskData)
       });
-      showNotification('Task created successfully', 'success');
+      if (!result.pending) showNotification('Task created successfully', 'success');
     }
     
     closeTaskModal();
@@ -6279,6 +6589,11 @@ async function uploadMod(file, type) {
     if (!response.ok) {
       const error = await response.json();
       throw new Error(error.error || 'Upload failed');
+    }
+    const result = await response.json();
+    if (result.pending) {
+      showNotification(result.message, 'info');
+      return;
     }
     
     showNotification('Mod uploaded successfully', 'success');
@@ -7592,6 +7907,7 @@ function updateWhitelistToggleBtn(enabled, available) {
     return;
   }
   btn.disabled = false;
+  btn.dataset.enabled = enabled ? 'true' : 'false';
   if (enabled) {
     btn.textContent = `✅ ${short}: ON`;
     btn.className = 'btn btn-small btn-success';
@@ -7605,13 +7921,16 @@ function updateWhitelistToggleBtn(enabled, available) {
 
 async function toggleWhitelistSetting() {
   try {
+    const btn = document.getElementById('whitelist-toggle-btn');
     const result = await apiRequest(`/api/servers/${currentServerId}/players/whitelist-toggle`, {
-      method: 'PATCH'
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: btn.dataset.enabled !== 'true' })
     });
+    if (result.pending) return;
     updateWhitelistToggleBtn(result.enabled, true);
     showNotification(`${whitelistLabel()} ${result.enabled ? 'enabled' : 'disabled'}. Restart server for changes to take effect.`, 'success');
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7624,7 +7943,7 @@ async function whitelistPlayerByUuid(uuid) {
     showNotification(result.message || 'Player added to whitelist', 'success');
     loadAllPlayerData();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7639,7 +7958,7 @@ async function banPlayerByUuid(uuid) {
     showNotification(result.message || 'Player has been banned', 'success');
     loadAllPlayerData();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7737,7 +8056,7 @@ async function addOperator() {
     showNotification(result.message || `${name} added as operator`, 'success');
     loadOperators();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7789,7 +8108,7 @@ async function saveOperator() {
     showNotification(result.message || 'Operator updated', 'success');
     loadOperators();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7808,7 +8127,7 @@ async function removeOperator(uuid, name) {
     showNotification(result.message || `${name} removed from operators`, 'success');
     loadOperators();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7822,7 +8141,7 @@ async function makePlayerOp(uuid) {
     showNotification(result.message || 'Player added as operator', 'success');
     loadAllPlayerData();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7866,7 +8185,7 @@ async function addToWhitelist() {
     showNotification(result.message || `${name} added to the ${whitelistLabel().toLowerCase()}`, 'success');
     loadWhitelist();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7884,7 +8203,7 @@ async function removeFromWhitelist(uuid, name) {
     showNotification(result.message || `${name} removed from the ${label}`, 'success');
     loadWhitelist();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7924,16 +8243,17 @@ async function banPlayer() {
   }
   
   try {
-    await apiRequest(`/api/servers/${currentServerId}/players/banned`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/players/banned`, {
       method: 'POST',
       body: JSON.stringify({ name, reason, expires })
     });
     
     closeBanPlayerModal();
+    if (result.pending) return;
     showNotification(`${name} has been banned`, 'success');
     loadBannedPlayers();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7941,14 +8261,15 @@ async function unbanPlayer(uuid, name) {
   if (!await confirmAction(`Unban ${name}?`, { title: 'Unban Player', icon: '🚫', okText: 'Unban', okClass: 'btn-success' })) return;
   
   try {
-    await apiRequest(`/api/servers/${currentServerId}/players/banned/${uuid}`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/players/banned/${uuid}`, {
       method: 'DELETE'
     });
-    
+    if (result.pending) return;
+
     showNotification(`${name} has been unbanned`, 'success');
     loadBannedPlayers();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -7995,12 +8316,12 @@ async function kickPlayerOnline(name) {
     showNotification(result.message || `${name} has been kicked`, 'success');
     loadOnlinePlayers();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
 async function banPlayerOnline(name) {
-  const reason = prompt(`Reason for banning ${name}:`) ?? '';
+  const reason = prompt(`Reason for banning ${name}:`);
   if (reason === null) return;
   try {
     const result = await apiRequest(`/api/servers/${currentServerId}/players/banned`, {
@@ -8010,7 +8331,7 @@ async function banPlayerOnline(name) {
     showNotification(result.message || `${name} has been banned`, 'success');
     loadAllPlayerData();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8035,11 +8356,11 @@ async function viewPlayerStats(uuid) {
         <h4 style="margin-bottom: 8px;">Highlights</h4>
         <table class="players-table">
           <tr><td>⏱ Playtime</td><td><strong>${playtimeHours} hours</strong></td></tr>
-          <tr><td>💀 Deaths</td><td><strong>${h.deaths || 0}</strong></td></tr>
-          <tr><td>⚔️ Player Kills</td><td><strong>${h.playerKills || 0}</strong></td></tr>
-          <tr><td>🐾 Mob Kills</td><td><strong>${h.mobKills || 0}</strong></td></tr>
+          <tr><td>💀 Deaths</td><td><strong>${escapeHtml(String(h.deaths || 0))}</strong></td></tr>
+          <tr><td>⚔️ Player Kills</td><td><strong>${escapeHtml(String(h.playerKills || 0))}</strong></td></tr>
+          <tr><td>🐾 Mob Kills</td><td><strong>${escapeHtml(String(h.mobKills || 0))}</strong></td></tr>
           <tr><td>🏃 Distance Walked</td><td><strong>${distanceKm} km</strong></td></tr>
-          <tr><td>⬆️ Jumps</td><td><strong>${h.jumps || 0}</strong></td></tr>
+          <tr><td>⬆️ Jumps</td><td><strong>${escapeHtml(String(h.jumps || 0))}</strong></td></tr>
         </table>
       </div>
       <details>
@@ -8048,7 +8369,7 @@ async function viewPlayerStats(uuid) {
           <thead><tr><th>Statistic</th><th>Value</th></tr></thead>
           <tbody>
             ${Object.entries(allStats).sort((a,b) => a[0].localeCompare(b[0])).map(([k,v]) =>
-              `<tr><td>${escapeHtml(k)}</td><td>${v}</td></tr>`
+              `<tr><td>${escapeHtml(k)}</td><td>${escapeHtml(String(v))}</td></tr>`
             ).join('')}
           </tbody>
         </table>
@@ -8081,10 +8402,10 @@ async function viewPlayerInventory(uuid) {
       if (!filled.length) return '<p style="color:var(--text-muted);font-style:italic;">Empty</p>';
       return `<ul style="margin:0;padding-left:20px;font-size:0.9em;">${
         filled.map(item => {
-          const id = (item.id || '').replace('minecraft:', '');
+          const id = String(item.id || '').replace('minecraft:', '');
           const count = item.Count || item.count || 1;
           const slot = item.Slot !== undefined ? `[${item.Slot}] ` : '';
-          return `<li>${escapeHtml(slot)}<strong>${escapeHtml(id)}</strong> ×${count}</li>`;
+          return `<li>${escapeHtml(slot)}<strong>${escapeHtml(id)}</strong> ×${escapeHtml(String(count))}</li>`;
         }).join('')
       }</ul>`;
     }
@@ -8092,8 +8413,8 @@ async function viewPlayerInventory(uuid) {
     content.innerHTML = `
       <div style="margin-bottom:8px;">
         <strong>Health:</strong> ${data.health != null ? Math.round(data.health * 5) + '%' : '—'} &nbsp;
-        <strong>Food:</strong> ${data.food != null ? data.food + '/20' : '—'} &nbsp;
-        <strong>XP Level:</strong> ${data.xpLevel != null ? data.xpLevel : '—'} &nbsp;
+        <strong>Food:</strong> ${data.food != null ? escapeHtml(String(data.food)) + '/20' : '—'} &nbsp;
+        <strong>XP Level:</strong> ${data.xpLevel != null ? escapeHtml(String(data.xpLevel)) : '—'} &nbsp;
         <strong>Game Mode:</strong> ${escapeHtml(gameType)}
       </div>
       <div style="margin-bottom:12px;"><strong>🗡️ Armor</strong>${renderItems(data.armor)}</div>
@@ -8188,20 +8509,21 @@ async function banIp() {
     showNotification(result.message || `${ip} has been banned`, 'success');
     loadBannedIPs();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
 async function unbanIp(ip) {
   if (!await confirmAction(`Unban IP ${ip}?`, { title: 'Unban IP', icon: '🌐', okText: 'Unban', okClass: 'btn-success' })) return;
   try {
-    await apiRequest(`/api/servers/${currentServerId}/players/banned-ips/${encodeURIComponent(ip)}`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/players/banned-ips/${encodeURIComponent(ip)}`, {
       method: 'DELETE'
     });
+    if (result.pending) return;
     showNotification(`${ip} has been unbanned`, 'success');
     loadBannedIPs();
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8336,7 +8658,7 @@ async function sendPlayerMessage() {
     });
     showNotification(result.message || 'Message sent', 'success');
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8469,7 +8791,7 @@ async function saveScheduledMessage() {
     loadScheduledMessages();
     showNotification(msgId ? 'Message updated' : 'Message created', 'success');
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8479,7 +8801,7 @@ async function editScheduledMessage(msgId) {
     const msg = (data.messages || []).find(m => m.id === msgId);
     if (msg) openScheduledMsgModal(msg);
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8491,7 +8813,7 @@ async function toggleScheduledMessage(msgId, enable) {
     loadScheduledMessages();
     showNotification(enable === 'true' || enable === true ? 'Message enabled' : 'Message disabled', 'success');
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8502,7 +8824,7 @@ async function deleteScheduledMessage(msgId) {
     loadScheduledMessages();
     showNotification('Message deleted', 'success');
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -8521,7 +8843,7 @@ async function testScheduledMessage(msgId) {
     });
     showNotification('Test message sent', 'success');
   } catch (error) {
-    // Error shown by apiRequest
+    showNotification(error.message, 'error');
   }
 }
 
@@ -9443,10 +9765,14 @@ async function saveProperties() {
   });
   
   try {
-    await apiRequest(`/api/servers/${currentServerId}/properties`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/properties`, {
       method: 'POST',
       body: JSON.stringify({ properties: updatedProperties })
     });
+    if (result.pending) {
+      loadProperties(); // Back to the values that still apply
+      return;
+    }
     
     showNotification('Properties saved successfully. Restart the server for changes to take effect.', 'success');
     loadProperties(); // Reload to show saved state
@@ -9556,6 +9882,11 @@ async function uploadResourcePack(file) {
     }
     
     const data = await response.json();
+    if (data.pending) {
+      showNotification(data.message, 'info');
+      loadResourcePack();
+      return;
+    }
     
     showNotification('Resource pack uploaded successfully!', 'success');
     
@@ -9582,11 +9913,11 @@ async function deleteResourcePack() {
   statusDiv.innerHTML = '<div class="loading">Deleting resource pack...</div>';
   
   try {
-    await apiRequest(`/api/servers/${currentServerId}/resourcepack`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/resourcepack`, {
       method: 'DELETE'
     });
     
-    showNotification('Resource pack deleted successfully', 'success');
+    if (!result.pending) showNotification('Resource pack deleted successfully', 'success');
     loadResourcePack();
   } catch (error) {
     statusDiv.innerHTML = `<div class="error-message">Delete failed: ${escapeHtml(error.message)}</div>`;
@@ -9647,16 +9978,21 @@ async function loadCannedCommands() {
   }
 }
 
+// Resolves to true once the commands are saved, false if that failed or is
+// waiting for approval; the list then goes back to what the server has.
 async function saveCannedCommandsToServer() {
-  if (!currentServerId) return;
+  if (!currentServerId) return false;
   try {
-    await apiRequest(`/api/servers/${currentServerId}/canned-commands`, {
+    const result = await apiRequest(`/api/servers/${currentServerId}/canned-commands`, {
       method: 'PUT',
       body: JSON.stringify({ autoExecute: _autoExec, commands: _cannedCommands })
     });
+    if (!result.pending) return true;
+    loadCannedCommands();
   } catch (err) {
     showNotification('Failed to save commands: ' + err.message, 'error');
   }
+  return false;
 }
 
 function renderCannedCommandsGrid() {
@@ -9773,8 +10109,7 @@ async function saveAddCmdModal() {
   closeAddCmdModal();
   renderCannedCommandsGrid();
   renderCannedCommandsTable();
-  await saveCannedCommandsToServer();
-  showNotification('Command saved', 'success');
+  if (await saveCannedCommandsToServer()) showNotification('Command saved', 'success');
 }
 
 async function deleteCannedCommand(idx) {
